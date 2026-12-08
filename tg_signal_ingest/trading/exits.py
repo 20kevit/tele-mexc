@@ -319,6 +319,7 @@ class Path1Exits:
         self.backoff_s = tuple(backoff_s) or (1.0,)
         self.tp1_pct = Decimal(str(tp1_pct))
         self.max_tp_replacements = max(0, int(max_tp_replacements))
+        self._balance_alerts: dict[str, str] = {}  # alert-on-change de-duplication
 
     # ------------------------------------------------------------ helpers
 
@@ -577,12 +578,49 @@ class Path1Exits:
                 price = None
         if price is not None and price <= _d(plan["sl_price"]):
             return self.stop_loss(trade_id, reason=f"reconcile: price {price} <= SL {plan['sl_price']}")
+        plan = self._check_balance(plan)
         dead = [r for r in TP_ROLES if plan.get(f"{r}_status") in DEAD_ORDER_STATUSES]
         if plan["state"] == PLACING or dead:
             if dead:
                 plan = self.store.update(trade_id, state=PLACING)
             plan = self.place_missing_tps(plan)
         return plan
+
+    def _check_balance(self, plan: dict[str, Any]) -> dict[str, Any]:
+        """Alert (once per change) when the account holds less base than the plan still covers."""
+
+        try:
+            balances = self.adapter.get_balances()
+            step = self._filters(plan["symbol"]).step_size
+        except ExchangeError:
+            return plan
+        held = ZERO
+        for bal in balances:
+            if bal.asset.upper() == str(plan["base_asset"]).upper():
+                held = bal.total
+                break
+        remaining = self.remaining_qty(plan)
+        if held + step <= remaining:
+            text = f"balance short: holds {held} {plan['base_asset']} but {remaining} is still to be exited"
+            if self._balance_alerts.get(plan["trade_id"]) != text:
+                self._balance_alerts[plan["trade_id"]] = text
+                plan = self.store.update(plan["trade_id"], last_error=text)
+                self._notify(plan, "EXIT_BALANCE_SHORT", text + " (manual sale or transfer?)")
+        return plan
+
+    def find_orphans(self, known_client_ids: set[str], prefixes: Sequence[str] = ("x",)) -> list[OrderInfo]:
+        """Open orders that look bot-owned (client id prefix) but belong to no known plan/intent."""
+
+        out: list[OrderInfo] = []
+        for order in self.adapter.get_open_orders(None):
+            coid = order.client_order_id or ""
+            if coid and coid not in known_client_ids and any(coid.startswith(p) for p in prefixes):
+                out.append(order)
+        return out
+
+    def known_client_ids(self) -> set[str]:
+        rows = self.store.db.conn.execute("SELECT tp1_coid, tp2_coid, sl_coid FROM exit_plans").fetchall()
+        return {str(v) for row in rows for v in tuple(row) if v}
 
     # ------------------------------------------------------------ stop-loss
 

@@ -492,6 +492,8 @@ class TradeManager:
                     except Exception as exc:  # noqa: BLE001 - never block recovery
                         log.error("recovery reconcile failed for %s: %s", current["trade_id"], exc)
                         self._record_error(current, f"recovery failed: {exc}", "reconciliation")
+            if self.exits is not None:
+                self._path1_audit_orphans()
         finally:
             self._refresh_buy_block()
 
@@ -3200,6 +3202,8 @@ class TradeManager:
                         self._reconcile_trade(current["trade_id"])
                     except Exception as exc:  # noqa: BLE001
                         log.error("reconcile failed for %s: %s", current["trade_id"], exc)
+            if self.exits is not None:
+                self._path1_audit_orphans()
         finally:
             self._refresh_buy_block()
 
@@ -3727,6 +3731,14 @@ class TradeManager:
         self.store.update_trade_fields(trade["trade_id"], tp1_sold_qty=tp1, tp2_sold_qty=tp2, sl_executed_qty=sl)
 
     def _sold_for_kind(self, trade: dict[str, Any], kind: str) -> Decimal:
+        if self.exits is not None:
+            plan = self.exits.store.get(trade["trade_id"])
+            if plan is not None:
+                # Path 1: the exit plan is the single source of sold quantities.
+                if kind in ("tp1", "tp2"):
+                    return self.exits.tp_filled(plan, kind)
+                if kind == "stop_loss":
+                    return _dec(plan["sl_sold_qty"]) or Decimal("0")
         total = Decimal("0")
         covered_ids: set[str] = set()
         for order in self.store.list_trade_orders(trade["trade_id"], kind=kind):
@@ -4048,6 +4060,33 @@ class TradeManager:
         return plan["state"] in (path1.UNPROTECTABLE, path1.SL_FAILED) or (
             plan["state"] == path1.PLACING and self.exits.working_tp_qty(plan) <= 0
         )
+
+    def _path1_audit_orphans(self) -> list[str]:
+        """D6: open orders that carry a bot client id but match no plan/intent are reported.
+
+        They are never cancelled or adopted automatically: without a durable
+        trade row the bot cannot know the signal's SL/TP ladder.
+        """
+
+        assert self.exits is not None
+        try:
+            known = self.exits.known_client_ids()
+            rows = self.store.db.conn.execute("SELECT client_order_id FROM order_intents").fetchall()
+            known |= {str(r[0]) for r in rows if r[0]}
+            orphans = self.exits.find_orphans(known, prefixes=("x", "tsi"))
+        except Exception as exc:  # noqa: BLE001 - audit only
+            log.warning("orphan-order audit failed: %s", exc)
+            return []
+        reported: list[str] = []
+        for order in orphans:
+            text = (
+                f"open {order.side} {order.order_type} {order.symbol} order {order.client_order_id} "
+                f"(qty {order.orig_qty} @ {order.price}) has a bot client id but no local trade; "
+                "left untouched — review manually"
+            )
+            self._notify_trade({"trade_id": "global", "symbol": order.symbol}, "EXIT_ORPHAN_ORDER", text)
+            reported.append(str(order.client_order_id))
+        return reported
 
     def _notify_plan(self, plan: dict[str, Any], key: str, text: str) -> None:
         trade = self.store.get_trade(str(plan.get("trade_id")))
