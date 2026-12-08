@@ -60,6 +60,12 @@ CLOSED = "closed"  # flat (or only unsellable dust left, recorded as residual)
 UNPROTECTABLE = "unprotectable"  # quantity too small for any exit order; operator alerted
 
 OPEN_PLAN_STATES = (PLACING, ACTIVE, SL_EXECUTING, SL_FAILED)
+
+#: Read by the live guard.  They are True only because step 4 (exits) and step 5
+#: (D6 reconciliation) are implemented here and covered by
+#: tests/test_path1_exits.py, test_path1_engine.py and test_path1_reconciliation.py.
+PATH1_EXITS_READY = True
+RECONCILIATION_READY = True
 TP_ROLES = ("tp1", "tp2")
 LIVE_ORDER_STATUSES = ("NEW", "PARTIALLY_FILLED", "PENDING_NEW")
 DEAD_ORDER_STATUSES = ("CANCELED", "REJECTED", "EXPIRED", "PENDING_CANCEL_FAILED")
