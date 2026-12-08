@@ -388,7 +388,7 @@ class ToobitSpotAdapter(ExchangeAdapter):
     name = "toobit"
     supports_oco = False
     supports_attached_protection = False
-    supports_fill_stream = False  # step 2 wires the user-data stream
+    supports_fill_stream = True  # via ToobitUserDataStream; polling stays authoritative
     supports_order_test = True
     max_batch_orders = MAX_BATCH_ORDERS
     retries_timestamp_reads = True
@@ -435,6 +435,7 @@ class ToobitSpotAdapter(ExchangeAdapter):
         self._offset_at: float | None = None
         self._cooldown_until = 0.0
         self._consecutive_429 = 0
+        self._fill_callbacks: list[FillCallback] = []
 
     # ------------------------------------------------------------ repr/safety
 
@@ -1024,5 +1025,45 @@ class ToobitSpotAdapter(ExchangeAdapter):
 
     # ----------------------------------------------------------- streams
 
+    def create_listen_key(self) -> str:
+        """``POST /api/v1/userDataStream`` → listenKey (valid 60 min)."""
+
+        payload = self._signed("POST", "/api/v1/userDataStream")
+        key = payload.get("listenKey") if isinstance(payload, dict) else None
+        if not key:
+            raise ExchangeUnexpectedResponse("toobit userDataStream returned no listenKey")
+        return str(key)
+
+    def keepalive_listen_key(self, listen_key: str) -> None:
+        """``PUT /api/v1/userDataStream`` (docs: extend ~every 30 min)."""
+
+        self._signed("PUT", "/api/v1/userDataStream", {"listenKey": listen_key})
+
+    def close_listen_key(self, listen_key: str) -> None:
+        self._signed("DELETE", "/api/v1/userDataStream", {"listenKey": listen_key})
+
     def subscribe_fills(self, callback: FillCallback) -> Callable[[], None]:
-        raise ExchangeConfigError("toobit fill stream is provided by ToobitUserDataStream (polling remains primary)")
+        """Register a fill callback fed by :class:`ToobitUserDataStream`.
+
+        The stream is an accelerator only; REST polling/reconcile remains
+        authoritative (the docs say user feeds are not guaranteed when busy).
+        """
+
+        with self._lock:
+            self._fill_callbacks.append(callback)
+
+        def _unsubscribe() -> None:
+            with self._lock:
+                if callback in self._fill_callbacks:
+                    self._fill_callbacks.remove(callback)
+
+        return _unsubscribe
+
+    def emit_fill(self, fill: Fill) -> None:
+        with self._lock:
+            callbacks = list(self._fill_callbacks)
+        for cb in callbacks:
+            try:
+                cb(fill)
+            except Exception as exc:  # noqa: BLE001 - one bad consumer must not stop the stream
+                log.error("fill callback failed (%s)", exc.__class__.__name__)
