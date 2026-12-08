@@ -39,7 +39,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any
 
-from .errors import ExchangeUnexpectedResponse
+from .errors import ExchangeError, ExchangeOrderNotFound, ExchangeUnexpectedResponse
 from .symbols import SymbolFilters, SymbolRulesRegistry
 
 # ------------------------------------------------------------------ statuses
@@ -360,6 +360,31 @@ class ExchangeAdapter(abc.ABC):
         """Validate an order without sending it (raises on rejection)."""
 
         raise ExchangeUnexpectedResponse(f"{self.name} adapter has no validate-only order endpoint")
+
+    def cancel_many(self, *, symbol: str, order_ids: Sequence[str]) -> dict[str, ExchangeError]:
+        """Cancel several orders by exchange id; returns ``{order_id: error}`` for failures only."""
+
+        failures: dict[str, ExchangeError] = {}
+        for order_id in order_ids:
+            if not order_id:
+                continue
+            try:
+                self.cancel(symbol=symbol, order_id=str(order_id))
+            except ExchangeError as exc:
+                failures[str(order_id)] = exc
+        return failures
+
+    def cancel_all_open(self, symbol: str) -> None:
+        """Cancel every open order for exactly one symbol (account-wide is refused)."""
+
+        wanted = symbol.strip().upper()
+        if not wanted:
+            raise ValueError("cancel_all_open requires a symbol (account-wide cancel is refused)")
+        for order in self.get_open_orders(wanted):
+            try:
+                self.cancel(symbol=wanted, order_id=order.order_id, client_order_id=order.client_order_id)
+            except ExchangeOrderNotFound:
+                continue
 
     # ----------------------------------------------- trade permission gate
 
