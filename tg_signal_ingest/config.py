@@ -97,6 +97,11 @@ class TradingConfig:
     tp1_allocation_pct_of_acquired: float = 50.0
     tp2_allocation_pct_of_remaining: float = 100.0
     stop_loss_max_retries: int = 3
+    # Path 1 (Toobit): seconds between stop-loss sequence retries.
+    stop_loss_retry_backoff_s: tuple[float, ...] = (1.0, 2.0, 4.0, 8.0)
+    # Path 1 pre-entry sizing assumes the BUY fee is charged in the base asset
+    # at this rate (DEFAULT 0.1 %; set it to your Toobit fee tier).
+    exit_fee_rate_estimate: float = 0.001
     # Deprecated compatibility setting. The Stop-Loss activation trigger is
     # always exactly the configured Stop-Loss exit price; the only accepted
     # value is zero. A nonzero value is rejected during configuration loading.
@@ -139,6 +144,8 @@ class TradingConfig:
             "tp1_allocation_pct_of_acquired": self.tp1_allocation_pct_of_acquired,
             "tp2_allocation_pct_of_remaining": self.tp2_allocation_pct_of_remaining,
             "stop_loss_max_retries": self.stop_loss_max_retries,
+            "stop_loss_retry_backoff_s": list(self.stop_loss_retry_backoff_s),
+            "exit_fee_rate_estimate": self.exit_fee_rate_estimate,
             "stop_loss_trigger_offset_ticks": self.stop_loss_trigger_offset_ticks,
             "monitor_poll_interval_s": self.monitor_poll_interval_s,
             "monitor_max_retries": self.monitor_max_retries,

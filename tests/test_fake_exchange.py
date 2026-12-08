@@ -278,4 +278,5 @@ def test_real_engine_entry_leg_runs_offline_against_fake_exchange(cfg, repo):
     assert trade is not None
     # The fill (and its base-asset fee) were synced from the fake's account trades.
     assert Decimal(trade["acquired_base_qty"]) == Decimal("0.2")
-    assert fx.free("BTC") == Decimal("0.1998")
+    assert fx.free("BTC") + fx.locked_balance("BTC") == Decimal("0.1998")
+    assert trade["trade_state"] == "exits_active"  # path-1 TPs placed right after the fill

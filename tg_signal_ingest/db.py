@@ -1690,6 +1690,53 @@ MIGRATIONS: list[tuple[int, MigrationStep]] = [
         """,
     ),
     (25, _migration_25_domain_event_envelope),
+    (
+        26,
+        """
+        -- Toobit "path 1" exits (D2/D4/D5/D7): two native LIMIT SELL take-profits
+        -- plus a bot-managed stop-loss.  One durable row per trade. The
+        -- client order ids are deterministic (signal id + role) so a restart
+        -- can always adopt the orders it already placed.
+        CREATE TABLE IF NOT EXISTS exit_plans (
+            trade_id          TEXT PRIMARY KEY,
+            signal_id         TEXT NOT NULL,
+            symbol            TEXT NOT NULL,
+            base_asset        TEXT NOT NULL,
+            state             TEXT NOT NULL,
+            entry_qty         TEXT NOT NULL DEFAULT '0',
+            base_fee          TEXT NOT NULL DEFAULT '0',
+            protected_qty     TEXT NOT NULL DEFAULT '0',
+            tp1_price         TEXT,
+            tp2_price         TEXT,
+            sl_price          TEXT NOT NULL,
+            tp1_qty           TEXT NOT NULL DEFAULT '0',
+            tp2_qty           TEXT NOT NULL DEFAULT '0',
+            tp1_coid          TEXT,
+            tp2_coid          TEXT,
+            tp1_order_id      TEXT,
+            tp2_order_id      TEXT,
+            tp1_status        TEXT,
+            tp2_status        TEXT,
+            tp1_executed      TEXT NOT NULL DEFAULT '0',
+            tp2_executed      TEXT NOT NULL DEFAULT '0',
+            tp1_prior_filled  TEXT NOT NULL DEFAULT '0',
+            tp2_prior_filled  TEXT NOT NULL DEFAULT '0',
+            tp1_replacements  INTEGER NOT NULL DEFAULT 0,
+            tp2_replacements  INTEGER NOT NULL DEFAULT 0,
+            sl_attempt        INTEGER NOT NULL DEFAULT 0,
+            sl_coid           TEXT,
+            sl_coid_settled   INTEGER NOT NULL DEFAULT 1,
+            sl_sold_qty       TEXT NOT NULL DEFAULT '0',
+            sl_reason         TEXT,
+            residual_qty      TEXT,
+            last_error        TEXT,
+            created_at        TEXT NOT NULL,
+            updated_at        TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_exit_plans_state ON exit_plans(state);
+        CREATE INDEX IF NOT EXISTS idx_exit_plans_symbol ON exit_plans(symbol)
+        """,
+    ),
 ]
 
 

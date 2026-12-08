@@ -143,6 +143,9 @@ class TradingStore:
         "stop_loss_executing",
         "exit_pending",
         "needs_reconciliation",
+        "exits_placing",
+        "exits_active",
+        "sl_selling",
     )
 
     def has_active_trade_for_symbol(self, symbol: str) -> dict[str, Any] | None:
