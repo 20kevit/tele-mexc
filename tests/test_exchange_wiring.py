@@ -168,3 +168,21 @@ def test_dry_run_state_reload(tmp_path):
                     client_order_id="e1")
     state = FakeExchangeState.load(tmp_path / "dry.json")
     assert len(state.orders) == 1 and state.free["USDT"] == Decimal("500") - Decimal("19.9")
+
+
+def test_keys_and_signatures_never_reach_logs(cfg, repo, tmp_path, caplog):
+    import logging
+
+    caplog.set_level(logging.DEBUG)
+    dry, transport, price = _toobit_dry_run(tmp_path)
+    dry.place_limit(symbol="ETHUSDT", side="BUY", quantity=Decimal("0.01"), price=Decimal("1990"),
+                    client_order_id="e1")
+    transport.routes[("POST", "/api/v1/spot/orderTest")] = [_resp({"code": -1022, "msg": "bad signature"}, 400)]
+    with pytest.raises(Exception):  # noqa: B017
+        dry.place_limit(symbol="ETHUSDT", side="BUY", quantity=Decimal("0.01"), price=Decimal("1980"),
+                        client_order_id="e2")
+    signatures = [c for c in transport.calls if "signature=" in (c["query"] or "") + str(c["body"] or "")]
+    assert signatures  # requests were signed...
+    text = caplog.text + repr(dry) + repr(dry.venue)
+    assert KEY not in text and SECRET not in text  # ...but nothing secret was logged
+    assert "signature=" not in text
