@@ -186,3 +186,13 @@ def test_keys_and_signatures_never_reach_logs(cfg, repo, tmp_path, caplog):
     text = caplog.text + repr(dry) + repr(dry.venue)
     assert KEY not in text and SECRET not in text  # ...but nothing secret was logged
     assert "signature=" not in text
+
+
+def test_market_monitor_price_readers_work_over_toobit_dry_run(cfg, repo, tmp_path):
+    dry, transport, price = _toobit_dry_run(tmp_path)
+    transport.routes[("GET", "/quote/v1/ticker/price")] = [
+        lambda m, url, h, b: _resp([{"s": "ETHUSDT", "p": price["ETHUSDT"]}, {"s": "BTCUSDT", "p": "90000"}])
+    ]
+    engine = build_trading_engine(cfg, repo, client=dry)
+    assert engine.fetch_market_price("ETHUSDT") == Decimal("2000")
+    assert engine.fetch_market_prices(["ETHUSDT", "BTCUSDT"]) == {"ETHUSDT": Decimal("2000"), "BTCUSDT": Decimal("90000")}
