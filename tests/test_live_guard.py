@@ -164,3 +164,15 @@ def test_runtime_arms_writes_only_after_the_guard_passes(cfg):
     assert seen == [False]
     armed = build_exchange_client(cfg, live_guard=lambda c, a: live_guard.LiveGuardReport(passed=True))
     assert isinstance(armed, ToobitSpotAdapter) and armed.live_writes_enabled is True
+
+
+def test_live_check_cli_never_arms_and_reports_missing_keys(cfg, monkeypatch, capsys):
+    import argparse
+
+    from tg_signal_ingest import main as cli
+
+    monkeypatch.setattr(cli, "_load_or_exit", lambda **kw: cfg)
+    rc = cli.cmd_trading_live_check(argparse.Namespace(as_if_live=True))
+    out = capsys.readouterr().out
+    assert rc == 1 and "TOOBIT_API_KEY" in out and "live mode stays refused" in out
+    assert cfg.exchange.mode == "dry_run"  # the evaluated copy never leaks back

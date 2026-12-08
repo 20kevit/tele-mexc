@@ -271,7 +271,7 @@ class TradingEngine:
         try:
             parse_account(self.client.account(), fetched_at=self._monotonic())
         except Exception as exc:  # noqa: BLE001 - unreadable credentials fail closed
-            log.error("MEXC account readiness check failed (%s)", exc.__class__.__name__)
+            log.error("exchange account readiness check failed (%s)", exc.__class__.__name__)
             self.mark_mexc_verified(False)
             return False
         self.mark_mexc_verified(True)

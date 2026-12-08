@@ -1,7 +1,154 @@
 # Trading Pipeline
 
-MEXC Spot order execution, from stored Telegram text to durable order state.
+From stored Telegram text to durable order state, executed on **Toobit Spot**.
 Architecture context: `docs/architecture.md`; schema: `docs/data-model.md`.
+
+> **Read this first.** The bot migrated from MEXC to Toobit Spot. The
+> sections up to "Configuration values" describe the current behaviour. Later
+> sections were written for MEXC. Their parsing, sizing, idempotency, intent
+> states, pause and audit rules still apply. Their **MEXC CLI backend, native
+> OCO exits and `/api/v3` endpoint details are historical**: Toobit has no
+> OCO, and exits use path 1 below. Verified Toobit API facts are in
+> `docs/exchanges/TOOBIT_SPOT_API.md`.
+
+## Toobit: entry (unchanged)
+
+- One fixed `order_quote_amount` per signal. The signal text never changes it.
+- D3 (recovery trigger, kept from the repo): trigger = Entry −
+  `entry_trigger_offset_ticks` × tickSize (default 3). The LIMIT BUY at Entry
+  is submitted once the observed price is `>= trigger`. Stale prices
+  (`entry_trigger_stale_threshold_s`) never arm it.
+- Before any BUY, the 50/50 split is checked. Each tranche
+  (protected qty × 50 %) must clear minNotional at its **TP price and at the SL
+  price**. Protected qty is estimated as floor(quote / Entry) minus a base-asset fee
+  of `exit_fee_rate_estimate`, floored to the step size. If either tranche is
+  too small, the intent is rejected with "skipped before entry … TP1/TP2
+  split … would be needed" and the owner is notified. The amount is never
+  increased.
+- Entry client order id: `tsi` + idempotency key prefix (deterministic per
+  signal). A create that ends with 5xx or timeout is resolved by querying that
+  id and is never resent.
+
+## Toobit: exits (path 1)
+
+Toobit Spot has no OCO and no stop or trigger order type. Exits are
+implemented in `tg_signal_ingest/trading/exits.py` and integrated in
+`TradeManager`:
+
+1. **Protected qty** = `floor_to_step(executedQty − commission paid in the
+   base asset, stepSize)`. It is recomputed from `account/trades`, so the real
+   commission is used.
+2. **TP1 / TP2**: the protected qty is split by
+   `tp1_allocation_pct_of_acquired` (default 50). TP1 gets the floored half and
+   TP2 gets the rest. Both are native GTC LIMIT SELLs placed in **one
+   `batchOrders` call** (≤ 20 items) with client ids `x<hash>-tp1` /
+   `x<hash>-tp2` (signal id + role).
+3. **Stop-loss (bot-managed)**: the SL price is fixed at the signal SL and
+   never moves. When a fresh price is `<= SL`, from a tick or from the
+   periodic reconciliation's own price read, one durable sequence runs:
+   - cancel both TPs;
+   - re-query each TP's executedQty;
+   - read the free base balance;
+   - MARKET SELL `min(remaining, free)` (`-sl` client id);
+   - verify that nothing sellable remains.
+
+   It is retried with `stop_loss_retry_backoff_s`, up to
+   `stop_loss_max_retries` per pass. After that, the plan is `sl_failed`, the
+   owner is alerted, and reconciliation keeps retrying. Dust below
+   minQty/minNotional is recorded as a residual.
+4. **Partial entry**: the first fill already gets TPs. Later fills are added
+   by re-placing TPs (`-tp1r1`, …). When the entry ends partially filled, the
+   unfilled rest is cancelled and what filled is protected.
+5. **TP fills while the SL runs**: re-querying executedQty after the cancel
+   means a TP that filled during the cancel is never sold twice.
+
+Trade states added for path 1: `exits_placing` (TPs not all confirmed;
+new BUYs are blocked), `exits_active`, `sl_selling`, then `closed`. A
+quantity too small for any exit order becomes `needs_reconciliation` with an
+alert. Plan details are in the `exit_plans` table (migration 26).
+
+### Reconciliation (D6)
+
+At startup and every `recon_interval_s`, open orders, balances and order
+history are compared with `exit_plans`:
+
+| Found | Action |
+| --- | --- |
+| entry filled, no TPs | place them |
+| TPs open, local state lost | adopt them by deterministic client id |
+| one TP filled (also while down) | record it; keep the other |
+| price at or below SL while down | run the SL sequence |
+| SL sequence interrupted | resume it (never sells twice) |
+| partial entry | cancel the unfilled rest, protect what filled |
+| bot client id with no local trade | alert once and leave it untouched |
+| balance below the expected qty | alert once and protect what is there |
+
+Orders without a bot client id (placed by hand) are never adopted or
+cancelled.
+
+### Residual risks of path 1
+
+- **No stop-loss while the bot is down.** The TPs rest on the exchange, but the
+  SL exists only in the bot. A crash during a dump leaves the position
+  unprotected on the downside until restart, when reconciliation sells at
+  market.
+- The SL is a MARKET SELL after a trigger seen by polling or WebSocket, so
+  slippage can be large on thin books.
+- Fill detection: REST polling (reconciliation and ticks) is primary.
+  `trading/fills.py` and `exchange/toobit_stream.py` (user-data WebSocket)
+  are implemented and tested, but are **not yet wired into `serve`**.
+
+## Dry-run and live guard
+
+- `EXCHANGE_MODE=dry_run` (default) wraps the Toobit adapter in
+  `DryRunExchange` (`exchange/dry_run.py`):
+  - prices, filters and the clock come from Toobit;
+  - every create goes to `orderTest` when keys are set (a rejection fails the
+    order exactly as live would);
+  - fills, balances and cancels are simulated on the fake exchange;
+  - the simulated state is saved in `data/dry_run_exchange.json`.
+
+  Engine evidence labels these calls `dry-run POST /api/v1/spot/order`.
+- `EXCHANGE=fake` uses only the offline fake exchange (no network).
+- `EXCHANGE_MODE=live` additionally requires
+  `TOOBIT_LIVE_TRADING=I_ACCEPT_REAL_ORDERS` and a passing LIVE GUARD
+  (`trading/live_guard.py`). Its checks:
+  - the confirmation value;
+  - path-1 and reconciliation present;
+  - keys set in the environment;
+  - the 50/50 split viable on `live_check_symbols` at a conservative SL;
+  - an `orderTest` preflight.
+
+  Until it passes, `ToobitSpotAdapter.live_writes_enabled` stays false, and
+  every create or cancel raises `AccidentalOrderRiskError` before a request
+  is built. Check with `tg-ingest trading live-check --as-if-live`.
+
+## Configuration values
+
+Secrets come only from the environment. An `api_key`/`api_secret` in
+`config.toml` is rejected.
+
+| Name (env / toml) | Default | Status | Meaning |
+| --- | --- | --- | --- |
+| `EXCHANGE` / `[exchange] name` | `toobit` | DECIDED | `toobit` or `fake`. `mexc` is refused (retired) |
+| `EXCHANGE_MODE` / `[exchange] mode` | `dry_run` | DECIDED | `dry_run` or `live`. The legacy `TRADING_MODE` stays rejected |
+| `TOOBIT_LIVE_TRADING` (env only) | unset | DECIDED | must equal `I_ACCEPT_REAL_ORDERS` for live |
+| `TOOBIT_API_KEY`, `TOOBIT_API_SECRET` (env only) | unset | DECIDED | read + spot trade. **Never withdrawal** |
+| `TOOBIT_BASE_URL` / `[exchange] toobit_base_url` | `https://api.toobit.com` | CARRY-OVER | https only |
+| `[exchange] toobit_recv_window_ms` | 5000 | DEFAULT | ≤ 60000 |
+| `[exchange] toobit_timeout_s` | 10 | DEFAULT | per request, ≤ 60 |
+| `[exchange] dry_run_quote_balance` | 1000 | DEFAULT | simulated USDT for dry-run |
+| `[exchange] dry_run_state_file` | `dry_run_exchange.json` | DEFAULT | in `data_dir` |
+| `[exchange] live_check_symbols` | BTC, ETH, SOL, XRP, DOGE (USDT) | DEFAULT | symbols for the startup split check |
+| `TRADING_ORDER_QUOTE_AMOUNT` / `[trading] order_quote_amount` | 3 (placeholder) | DECIDED (config) | trade size. **3 makes every signal skip. Use about 12–15** |
+| `[trading] tp1_allocation_pct_of_acquired` | 50 | DECIDED | TP1 share; TP2 gets the rest |
+| `[trading] entry_trigger_offset_ticks` | 3 | DECIDED (D3 recovery) | Entry − N ticks trigger |
+| `[trading] entry_trigger_stale_threshold_s` | 60 | CARRY-OVER | stale prices never arm the entry |
+| `TRADING_EXIT_FEE_RATE_ESTIMATE` / `[trading] exit_fee_rate_estimate` | 0.001 | DEFAULT | pre-entry fee estimate (base-asset fee). Set it to your tier |
+| `[trading] stop_loss_max_retries` | 3 | DEFAULT | SL sequence attempts per pass |
+| `stop_loss_retry_backoff_s` (code) | 1, 2, 4, 8 s | DEFAULT | SL retry backoff (not yet a toml key) |
+| `[trading] recon_interval_s` | 60 | DEFAULT | D6 periodic reconciliation, ≥ 5 |
+
 
 ## Audit note (2026-10-29)
 
@@ -434,7 +581,9 @@ Intent states (DB check constraint): `planned`, `submitting`, `submitted`,
 `reconciling`, `open`, `filled`, `canceled`, `failed`, `rejected`,
 `unknown_requires_reconciliation`, `canceled_local`.
 
-### Entry fills and native OCO exits
+### Entry fills and native OCO exits (historical, MEXC)
+
+> Not used on Toobit. Path 1 above replaces it.
 
 The current live backend (`HybridMexcClient`) reports
 `supports_attached_protection = False`: entries are not sent with attached
@@ -923,6 +1072,9 @@ balances. It never places, cancels or modifies an order.
 
 
 ## Live-enablement checklist (owner-authorized)
+
+> Historical MEXC checklist. For Toobit, use the staged first-live-test
+> checklist in `README.md`.
 
 1. Run `trading preflight --network`; confirm the CLI profile is saved/active,
    the CLI and REST keys read the same Spot account, and exit monitoring paths

@@ -1303,13 +1303,13 @@ def cmd_trading_cleanup_open_orders(args) -> int:
     """Inspect open orders; the legacy apply flag cannot cancel orders."""
 
     from .trading.cleanup import run_initial_open_order_cleanup
-    from .trading.runtime import build_mexc_client
+    from .trading.runtime import build_exchange_client
     from .trading.store import TradingStore
 
     cfg = _load_or_exit(require_credentials=False)
     db, repo = _new_repo(cfg)
     try:
-        client = build_mexc_client(cfg)
+        client = build_exchange_client(cfg)
         store = TradingStore(repo.db, cfg.trading)
         report = run_initial_open_order_cleanup(client, store, apply=bool(args.apply))
         print(report.render())
@@ -1321,6 +1321,43 @@ def cmd_trading_cleanup_open_orders(args) -> int:
         return 2
     finally:
         db.close()
+
+
+def cmd_trading_live_check(args) -> int:
+    """Evaluate the LIVE GUARD without arming anything.
+
+    It reads exchangeInfo and prices.  It sends at most one ``orderTest``
+    (validate-only; Toobit never matches it), and only when every offline
+    precondition passes.  It never places, cancels or modifies an order.
+    """
+
+    from .exchange.toobit import ToobitSpotAdapter
+    from .trading.live_guard import evaluate_live_guard
+
+    cfg = _load_or_exit(require_credentials=False)
+    x = cfg.exchange
+    if x.name != "toobit":
+        print(f"exchange={x.name}: live trading is only possible on Toobit")
+        print("RESULT: FAIL")
+        return 1
+    if not args.as_if_live and not x.live_requested:
+        print("EXCHANGE_MODE is dry_run (default).  Use --as-if-live to evaluate the guard for a planned live run.")
+    if args.as_if_live:
+        import dataclasses
+
+        x = dataclasses.replace(x, mode="live", live_confirmation="I_ACCEPT_REAL_ORDERS")
+        cfg = dataclasses.replace(cfg, exchange=x)
+    adapter = ToobitSpotAdapter(
+        x.toobit.api_key, x.toobit.api_secret, base_url=x.toobit.base_url,
+        recv_window_ms=x.toobit.recv_window_ms, timeout_s=x.toobit.timeout_s, live_writes_enabled=False,
+    )
+    report = evaluate_live_guard(cfg, adapter)
+    for sym in report.symbols:
+        print(f"  {'OK  ' if sym.ok else 'FAIL'} {sym.symbol}: {sym.detail}")
+    for problem in report.problems:
+        print(f"  problem: {problem}")
+    print("RESULT: PASS (live mode could be armed)" if report.passed else "RESULT: FAIL (live mode stays refused)")
+    return 0 if report.passed else 1
 
 
 def cmd_trading_preflight(args) -> int:
@@ -1781,6 +1818,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="run live doctor and read-only access checks (requires network)",
     )
     ts_preflight.set_defaults(func=cmd_trading_preflight)
+    ts_live = ts_sub.add_parser(
+        "live-check",
+        help="evaluate the Toobit LIVE GUARD (reads + one orderTest; never places or cancels orders)",
+    )
+    ts_live.add_argument(
+        "--as-if-live", action="store_true",
+        help="evaluate as if EXCHANGE_MODE=live and confirmation were set (nothing is armed)",
+    )
+    ts_live.set_defaults(func=cmd_trading_live_check)
     ts_cleanup = ts_sub.add_parser(
         "cleanup-open-orders",
         help="inspect open orders without cancelling them",

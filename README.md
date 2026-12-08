@@ -4,17 +4,39 @@ Telegram channel ingestion service for a single Telegram account and a single
 selected signal channel. It persists every channel message (text, media,
 edits, deletions, replies, forwards, albums) in a local SQLite database, parses
 Spot signals, applies risk controls, and drives a durable order-intent state
-machine against the official MEXC Spot API.
+machine against **Toobit Spot** (MEXC is retired).
 
-**Automatic MEXC Spot execution.** The product has one execution behaviour:
-valid LONG/BUY signals from the selected channel are executed automatically with
-the owner's fixed quote amount. Futures/Perpetual/leveraged messages may be
-ingested; eligible LONG signals are normalized to Spot BUY. SHORT/SELL signals
-never execute. There is no SIM/TESTONLY/LIVE product-mode split, no symbol
-allowlist, and no per-order approval. Entry orders are LIMIT-only. The pipeline
-requires MEXC Spot credentials and the MEXC CLI write backend; there is no
-acknowledgement token or mode gate. No withdrawals, no Futures/Margin
-execution, and no unofficial endpoints.
+> **Live trading is OFF by default.** The default `EXCHANGE_MODE=dry_run`
+> reads real Toobit market data. Every order is validated with Toobit's
+> `orderTest` (when keys are present) and then simulated on a local fake
+> exchange. No real order is ever sent. Live orders need an explicit opt-in
+> **and** a passing startup live guard. See
+> [Toobit: dry-run, live guard and first live test](#toobit-dry-run-live-guard-and-first-live-test).
+
+**Strategy.** Valid LONG/BUY signals from the selected channel are executed
+with the owner's fixed quote amount (`TRADING_ORDER_QUOTE_AMOUNT`). The entry
+is unchanged: a conditional LIMIT BUY at Entry, armed when the price reaches
+Entry − 3 ticks (D3, `entry_trigger_offset_ticks`). Exits use **path 1**,
+because Toobit Spot has no OCO and no stop orders:
+
+1. The entry fills (fully or partly). Protected qty = executedQty − base-asset
+   fee, floored to the step size.
+2. That qty is split 50/50 into TP1 and TP2: two native LIMIT SELLs in one
+   `batchOrders` call.
+3. The stop-loss is **bot-managed** and fixed at the signal SL. When it
+   triggers: cancel both TPs → re-query their executedQty → read the free
+   balance → MARKET SELL the rest → verify the position is flat. Failures are
+   retried with backoff and alerted.
+4. Startup and periodic reconciliation (D6) rebuild state from open orders and
+   balances. Missing TPs are placed, existing TPs are adopted, and the unfilled
+   rest of a partial entry is cancelled.
+
+A signal is **skipped before entry** when either tranche would fall below
+minNotional at its TP price or at the SL price. The bot never increases the
+trade size.
+
+SHORT/SELL signals never execute. There is no withdrawal support, no
+Futures/Margin execution, and no unofficial endpoint.
 
 - Pause/resume and readiness are enforced at the submission boundary with a
   kernel file lock and a transactional check, not only in the UI.
@@ -33,10 +55,14 @@ execution, and no unofficial endpoints.
 - CLI: `tg-ingest` (setup, auth, channels, backfill, serve, status, diagnostics,
   trading status/signals/intents/parse/reconcile/repair-signals/readiness/cleanup-open-orders,
   owner control bot).
-- Exchange: MEXC Spot v3 REST (HMAC-SHA256 signing, documented endpoint weights,
-  process-shared rate gates, Decimal arithmetic, idempotent intents,
-  partial-fill tracking/reconciliation). Market monitoring batches all symbols
-  into one ticker request per interval and honors `429`/`418` `Retry-After`.
+- Exchange: Toobit Spot REST (`tg_signal_ingest/exchange/toobit.py`). It has
+  HMAC-SHA256 signing, server-time sync and Decimal arithmetic. Order ids are
+  deterministic (`newClientOrderId` from signal id + role). A 5xx or timeout on
+  a create is resolved by querying the client order id, never by a blind
+  retry. `429` waits for `X-Api-Limit-Reset-Timestamp`. Batches are limited to
+  20 orders. Fill detection reads the user-data WebSocket, with REST polling
+  as the primary path. Verified API facts:
+  `docs/exchanges/TOOBIT_SPOT_API.md`.
 
 See `docs/operations.md` for the full operator guide,
 `docs/CONTROL_BOT_FA.md` for the Persian owner guide, and
@@ -44,8 +70,10 @@ See `docs/operations.md` for the full operator guide,
 
 ## Reviewer quick start (offline)
 
-The test suite is fully mocked: it needs no Telegram session, no MEXC
-credentials, no network, and no production database.
+The test suite is fully mocked: it needs no Telegram session, no exchange
+credentials, no network, and no production database. Exchange tests run
+against a scripted HTTP transport and an in-memory fake exchange
+(`tg_signal_ingest/exchange/fake.py`).
 
 ```bash
 python3.12 -m venv .venv
@@ -81,56 +109,129 @@ dead-letter/ambiguous counts, and heartbeat staleness.
 
 ## Verification status
 
-- The parser and trading engine are tested with mocks and fixtures. Passing
-  tests are **not** proof of live exchange execution.
+- The parser, the trading engine, the Toobit adapter, path-1 exits and
+  reconciliation are tested offline with a scripted transport and a fake
+  exchange. Passing tests are **not** proof of live exchange behaviour.
+- **No real Toobit order has been placed by this code yet.** Follow the staged
+  checklist below before trusting it with money.
 - The structured parser covers the channel shape observed in the private
-  development sample; it is not a universal parser for arbitrary Telegram
-  signals.
-- Entry submission, fill synchronization, and OCO exit wiring are implemented
-  for MEXC Spot. Live signal-to-order and live OCO behavior remain unverified
-  until a genuine signal is observed and its exchange result is checked.
-- There is no withdrawal support, no Futures/Margin order execution, no SHORT
-  execution, and no unofficial exchange endpoint. Futures/Perpetual signal text
-  is ingested; eligible LONG signals execute as Spot BUY only.
+  development sample; it is not a universal parser.
 - Pre-existing external positions are outside the bot trade lifecycle and are
   never adopted automatically.
 
+## Toobit: dry-run, live guard and first live test
+
+### Modes
+
+| Setting | Values | Default |
+| --- | --- | --- |
+| `EXCHANGE` env / `[exchange] name` | `toobit`, `fake` (fully offline). `mexc` is refused | `toobit` |
+| `EXCHANGE_MODE` env / `[exchange] mode` | `dry_run`, `live` | `dry_run` |
+| `TOOBIT_LIVE_TRADING` env | must be exactly `I_ACCEPT_REAL_ORDERS` for live | unset |
+
+Run a dry-run by starting the service normally (`tg-ingest serve`) with the
+defaults. Market data comes from Toobit. Orders are checked with `orderTest`
+when keys are set, then simulated. The simulated account (start balance
+`dry_run_quote_balance`) is saved in `data/dry_run_exchange.json` and survives
+restarts. With `EXCHANGE=fake`, everything runs offline.
+
+### LIVE GUARD
+
+`EXCHANGE_MODE=live` is refused at startup unless **all** of these hold
+(`tg_signal_ingest/trading/live_guard.py`):
+
+1. `EXCHANGE=toobit` and `TOOBIT_LIVE_TRADING=I_ACCEPT_REAL_ORDERS`.
+2. Path-1 exits and D6 reconciliation are present in the build (they are
+   covered by `tests/test_path1_*.py`).
+3. `TOOBIT_API_KEY` / `TOOBIT_API_SECRET` are set in the environment.
+4. The configured trade size can be split 50/50 above minNotional at a TP and
+   at a conservative SL (−10 %) on every symbol in
+   `[exchange] live_check_symbols`.
+5. An `orderTest` preflight succeeds. This checks the signature, the clock and
+   the trade permission. `orderTest` never matches an order.
+
+Until the guard passes, the adapter's write guard blocks every create or
+cancel before any request is built. Run `tg-ingest trading live-check
+--as-if-live` to see the guard's verdict without arming anything.
+
+### Trade size
+
+The trade size is the configured `TRADING_ORDER_QUOTE_AMOUNT`
+(`[trading] order_quote_amount`). The code default of 3 USDT is only a
+placeholder. With Toobit's usual 5 USDT minNotional per order, **3 USDT makes
+every signal skip**, because each TP tranche would be about 1.5 USDT. **About
+12–15 USDT is a realistic minimum.** Each half must stay above 5 USDT even at
+the SL price after the fee. A wide SL needs more. The bot never raises the
+amount; the live guard refuses to start instead.
+
+### API key
+
+- Create a Toobit API key with **read + spot trade** permission only. It
+  **never needs withdrawal permission; do not grant it.** Prefer an IP
+  allowlist.
+- Keys come from the environment only (`TOOBIT_API_KEY`,
+  `TOOBIT_API_SECRET`). An `api_key`/`api_secret` in `config.toml` is
+  rejected. Keys and signatures are never logged or printed (repr is
+  redacted).
+
+### Staged first live test (owner-run, one step at a time)
+
+Each step needs the previous one to have passed. Do not skip steps.
+
+1. **Read-only key.** Use a key with read permission only.
+   `tg-ingest trading readiness --network` should show "Toobit read-only
+   access" PASS (exchangeInfo + signed balances).
+2. **orderTest.** Use a trade-permission key with the default dry-run.
+   Start `tg-ingest serve` and let one real signal flow through. The log
+   should show the entry and TP1/TP2 validated by `orderTest`, then
+   simulated. Run `tg-ingest trading live-check --as-if-live`; it must PASS
+   for your trade size.
+3. **Far-from-market limit buy, then cancel.** Do this by hand in the Toobit UI
+   or with a one-off script that you review yourself. Place a minimum LIMIT
+   BUY at about −50 %. Confirm the bot leaves it untouched: orders without a
+   bot client id are never adopted or cancelled. While the order is open, it
+   blocks bot entries on that symbol. Then cancel it. (The bot itself never
+   places this order. Its first real write is step 4.)
+4. **One minimal full cycle.** Set `TRADING_ORDER_QUOTE_AMOUNT` to about 12–15,
+   `EXCHANGE_MODE=live` and `TOOBIT_LIVE_TRADING=I_ACCEPT_REAL_ORDERS`.
+   Restart and wait for one signal. Check:
+   - the entry fills;
+   - TP1/TP2 appear as two LIMIT SELLs with the expected qty;
+   - one TP or the SL completes;
+   - the SL sequence ends flat.
+
+   Then set `EXCHANGE_MODE=dry_run` again.
+5. **Bot-kill test.** While TPs are open, stop the service (`systemctl stop`).
+   Optionally fill or cancel one TP by hand. Restart and confirm that
+   reconciliation adopts the open TPs, records the fill, and never duplicates
+   an order.
+
 ## Trading safety model
 
-- Every intent is written to SQLite before submission; the idempotency key is
-  based on Telegram `(channel, message)` identity, so edits cannot duplicate a
-  trade.
+- Every intent is written to SQLite before submission. The idempotency key is
+  based on Telegram `(channel, message)` identity, so edits cannot duplicate
+  a trade. Exchange client order ids are deterministic per
+  signal and role (entry, `tp1`, `tp2`, `sl`).
 - An uncertain submission becomes `unknown_requires_reconciliation` and is
-  never retried blindly. Reconciliation queries the exchange by order/client id.
-- Spot BUY only: SHORT/SELL instructions, emergency stop, ambiguous/invalid
-  signals, and unsupported symbols, precision, or notionals fail closed. There
-  is no symbol allowlist, signal-age limit, price-deviation threshold, or
-  daily/open-order cap. SL, TP1 and TP2 are mandatory and cannot be disabled.
-- Confirmed fills get two native OCO SELL exits (TP1 and TP2, each with the
-  stop-loss); partial or uncertain protection is reported honestly and
-  reconciled, never blindly resubmitted.
-- The pipeline requires MEXC Spot credentials and a healthy MEXC CLI write
-  backend. There is no acknowledgement token and no simulated/test-only mode.
-- The only cross-trade entry restriction is an actual MEXC open-order check for
-  the same symbol. Unresolved historical trades do not block unrelated symbols.
-- The optional Telegram control bot authenticates the personal session, verifies
-  MEXC permissions, and selects the channel. When `CONTROL_BOT_ENABLED` is true,
-  `tg-ingest serve` runs it inside the service process and holds both the serve
-  and control locks; `tg-ingest control run` is the standalone controller mode.
-  Two configured owners (Owner A and Owner B) have full owner-level controls.
-  The configured programmer has read-only technical/diagnostic access and is
-  never an owner. Trading producers only append local events; an independent
-  `tg-ingest notifications worker` delivers them. CRITICAL and owner-safety
-  alerts always reach both owners. Only a valid LONG/BUY channel signal
-  produces the signal-received receipt; SHORT/SELL and locally rejected
-  genuine signals produce an explicit rejection notice, while ordinary
-  channel messages are stored and audited without any Telegram notification.
-  See `docs/notification-readiness.md`. Its `/pause` and `/resume`
-  controls are enforced at the order-submission boundary with a kernel file lock
-  and a transactional readiness check. See `docs/CONTROL_BOT_FA.md`.
-- Before the first controlled start, run the non-trading readiness report.
-  `tg-ingest trading cleanup-open-orders` inspects open orders without canceling
-  them. Its legacy `--apply` flag cannot enable cancellation.
+  never retried blindly. Reconciliation queries the exchange by client order
+  id.
+- An entry is never left without protection by design. A signal that cannot be
+  protected (the 50/50 split is below minNotional) is skipped before entry.
+  New BUYs are blocked while a filled position has no working TP orders.
+  Reconciliation re-places missing TPs.
+- The stop-loss is bot-managed. While the bot is down, the TPs stay on the
+  exchange but **no stop-loss is watched**. This is the main residual risk of
+  path 1 (see `docs/trading.md`).
+- Spot BUY only. SHORT/SELL instructions, emergency stop, ambiguous or invalid
+  signals, and unsupported symbols, precision or notionals fail closed.
+- The optional Telegram control bot authenticates the personal session and
+  selects the channel. `/pause` and `/resume` are enforced at the
+  order-submission boundary with a kernel file lock and a transactional
+  readiness check. See `docs/CONTROL_BOT_FA.md` (some MEXC wording there is
+  historical).
+- Before the first controlled start, run `tg-ingest trading readiness`.
+  `tg-ingest trading cleanup-open-orders` inspects open orders without
+  cancelling them.
 
 ## Known limitations (platform-imposed)
 
