@@ -17,10 +17,11 @@ from dataclasses import dataclass, field
 from decimal import ROUND_DOWN, Decimal, InvalidOperation
 from typing import Any
 
+from ..exchange.errors import SymbolValidationError as _NeutralSymbolValidationError
 from .errors import MexcSymbolError
 
 
-class SymbolValidationError(MexcSymbolError):
+class SymbolValidationError(_NeutralSymbolValidationError, MexcSymbolError):
     """Local symbol/precision validation failed before reaching the exchange."""
 
 

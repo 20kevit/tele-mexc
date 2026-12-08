@@ -1,4 +1,10 @@
-"""Official MEXC Spot v3 REST client (documented endpoints only).
+"""Official MEXC Spot v3 REST client (documented endpoints only) — RETIRED.
+
+RETIRED: the bot now trades on Toobit through the exchange-neutral interface
+in ``tg_signal_ingest.exchange``.  This package is kept, unchanged in
+behaviour, only so legacy tests and operator tooling keep importing; new code
+must not import it.  Its error classes subclass the neutral
+``tg_signal_ingest.exchange.errors`` hierarchy.
 
 References (verified against the official docs on 2026-10-19):
 - https://www.mexc.com/api-docs/spot-v3/introduction (signing, buckets, limits)

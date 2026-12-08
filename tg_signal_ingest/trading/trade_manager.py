@@ -42,21 +42,23 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from ..locking import KeyedRLockPool
-from ..mexc.errors import (
-    MexcAuthError,
-    MexcConfigError,
-    MexcDuplicateOrder,
-    MexcNetworkError,
-    MexcOrderNotFound,
-    MexcOrderStateUncertain,
-    MexcPermissionError,
-    MexcPrecisionError,
-    MexcRateLimitError,
-    MexcServerError,
-    MexcSymbolError,
-    MexcUnexpectedResponse,
+from ..exchange.errors import (
+    ExchangeAuthError,
+    ExchangeConfigError,
+    ExchangeDuplicateOrder,
+    ExchangeNetworkError,
+    ExchangeOrderNotFound,
+    ExchangeOrderStateUncertain,
+    ExchangePermissionError,
+    ExchangePrecisionError,
+    ExchangeRateLimitError,
+    ExchangeServerError,
+    ExchangeSymbolError,
+    ExchangeUnexpectedResponse,
 )
+from ..exchange.base import ExchangeAdapter
 from ..telemetry import SLOW_LOCK_HOLD_MS, SLOW_LOCK_WAIT_MS, level_for
+from . import exits as path1
 from .domain_events import DomainEventConflict, build_domain_event
 from .parser import ParsedSignal
 from .parsing import parse_decimal as _dec
@@ -95,6 +97,21 @@ TERMINAL_TRADE_STATES = (
 # (manual review), this state is retried by reconciliation so the bot can
 # restore protection, while the global new-BUY block remains in force.
 UNPROTECTED_CRITICAL = "unprotected_critical"
+
+# Toobit "path 1" trade states (native LIMIT TPs + bot-managed stop-loss).
+# Exit details live in ``exit_plans`` (see trading/exits.py).
+PATH1_EXITS_PLACING = "exits_placing"
+PATH1_EXITS_ACTIVE = "exits_active"
+PATH1_SL_SELLING = "sl_selling"
+PATH1_TRADE_STATES = (PATH1_EXITS_PLACING, PATH1_EXITS_ACTIVE, PATH1_SL_SELLING)
+_PLAN_TO_TRADE_STATE = {
+    path1.PLACING: PATH1_EXITS_PLACING,
+    path1.ACTIVE: PATH1_EXITS_ACTIVE,
+    path1.SL_EXECUTING: PATH1_SL_SELLING,
+    path1.SL_FAILED: PATH1_SL_SELLING,
+    path1.CLOSED: "closed",
+    path1.UNPROTECTABLE: "needs_reconciliation",
+}
 
 # Reconciliation-required state — not terminal, not successfully completed.
 # Trades in this state must:
@@ -163,13 +180,13 @@ TERMINAL_ORDER_STATES = ("filled", "canceled", "rejected")
 # Write failures that do not prove the request was rejected.  They must never
 # be followed by an automatic resubmission of a *different* client order id.
 _UNCERTAIN_ERRORS = (
-    MexcNetworkError,
-    MexcUnexpectedResponse,
-    MexcServerError,
-    MexcRateLimitError,
+    ExchangeNetworkError,
+    ExchangeUnexpectedResponse,
+    ExchangeServerError,
+    ExchangeRateLimitError,
     # -2011/-2013 answering a create request: the order may have landed.
-    MexcOrderStateUncertain,
-    MexcOrderNotFound,
+    ExchangeOrderStateUncertain,
+    ExchangeOrderNotFound,
 )
 
 
@@ -201,13 +218,13 @@ def _is_retryable_oco_error(exc: BaseException) -> bool:
     if isinstance(
         exc,
         (
-            MexcPrecisionError,
-            MexcSymbolError,
-            MexcPermissionError,
-            MexcConfigError,
-            MexcAuthError,
-            MexcOrderNotFound,
-            MexcOrderStateUncertain,
+            ExchangePrecisionError,
+            ExchangeSymbolError,
+            ExchangePermissionError,
+            ExchangeConfigError,
+            ExchangeAuthError,
+            ExchangeOrderNotFound,
+            ExchangeOrderStateUncertain,
         ),
     ):
         return False
@@ -264,6 +281,18 @@ class TradeManager:
         self._clock = clock or time.monotonic
         self._trade_locks = KeyedRLockPool()
         self._buy_block_lock = threading.Lock()
+        # Path 1 exits run whenever the client is a neutral exchange adapter
+        # (Toobit, FakeExchange).  The retired MEXC client keeps the legacy OCO code.
+        self.exits: path1.Path1Exits | None = None
+        if isinstance(client, ExchangeAdapter):
+            self.exits = path1.Path1Exits(
+                client,
+                path1.ExitPlanStore(store.db, now=self._now),
+                notify=self._notify_plan,
+                max_retries=int(getattr(cfg, "stop_loss_max_retries", 3) or 0),
+                backoff_s=tuple(getattr(cfg, "stop_loss_retry_backoff_s", (1.0, 2.0, 4.0, 8.0))),
+                tp1_pct=Decimal(str(getattr(cfg, "tp1_allocation_pct_of_acquired", 50.0))),
+            )
 
     @contextlib.contextmanager
     def _hold_trade_lock(self, key: str, operation: str) -> Any:
@@ -463,6 +492,8 @@ class TradeManager:
                     except Exception as exc:  # noqa: BLE001 - never block recovery
                         log.error("recovery reconcile failed for %s: %s", current["trade_id"], exc)
                         self._record_error(current, f"recovery failed: {exc}", "reconciliation")
+            if self.exits is not None:
+                self._path1_audit_orphans()
         finally:
             self._refresh_buy_block()
 
@@ -522,6 +553,9 @@ class TradeManager:
         sl_price = _dec(parsed.stop_loss)
 
         problem = self._pre_buy_exit_problem(entry_price, tp1_price, tp2_price, sl_price, symbol_meta)
+        if problem is None and self.exits is not None:
+            assert tp1_price is not None and tp2_price is not None and sl_price is not None
+            problem = self._path1_sizing_problem(intent, entry_price, tp1_price, tp2_price, sl_price)
         if problem is not None:
             self._reject_trade_intent(intent, problem)
             return None
@@ -585,7 +619,7 @@ class TradeManager:
 
         if self.engine is None:
             return "no execution engine available for OCO exits"
-        if not callable(getattr(self.engine, "submit_oco_sell", None)):
+        if self.exits is None and not callable(getattr(self.engine, "submit_oco_sell", None)):
             return "execution engine cannot submit OCO exits"
         if symbol_meta is None:
             return "symbol metadata unavailable for exit-ladder validation"
@@ -701,6 +735,8 @@ class TradeManager:
         acquired = _dec(trade.get("acquired_base_qty")) or Decimal("0")
         if acquired <= 0:
             return False
+        if self.exits is not None:
+            return self._path1_unprotected(trade)
         remaining = self._remaining_base(trade)
         if remaining is None or remaining <= 0:
             return False
@@ -819,6 +855,11 @@ class TradeManager:
             return
         state = trade["trade_state"]
         try:
+            if self.exits is not None and state in (PATH1_EXITS_PLACING, PATH1_EXITS_ACTIVE):
+                plan = self.exits.on_price(trade["trade_id"], price)
+                if plan is not None:
+                    self._apply_plan(trade, plan)
+                return
             if state == "pending_entry":
                 self._check_entry_trigger(trade, price)
             elif state == UNPROTECTED_CRITICAL:
@@ -1019,6 +1060,9 @@ class TradeManager:
         intent_state = intent.get("state")
         if int(intent.get("fill_sync_required") or 0) == 1:
             return  # fill history pending; never size exits from stale data
+        if self.exits is not None:
+            self._path1_settle_entry(trade, intent)
+            return
         terminal = intent_state in TERMINAL_INTENT_STATES
         acquired = _dec(trade.get("acquired_base_qty")) or Decimal("0")
         if not terminal:
@@ -2170,6 +2214,9 @@ class TradeManager:
 
     def _place_oco_exits(self, trade: dict[str, Any]) -> None:
         """Protect each incremental Entry-fill tranche with two independent OCOs."""
+        if self.exits is not None:
+            self._path1_protect(trade)
+            return
         if self.engine is None:
             self._record_error(trade, "no engine available for OCO exits", "runtime")
             self._refresh_buy_block()
@@ -2633,7 +2680,7 @@ class TradeManager:
                 kind=target,
                 trade_order_id=order["trade_order_id"],
             )
-        except MexcDuplicateOrder as exc:
+        except ExchangeDuplicateOrder as exc:
             self.store.transition_trade_order(
                 order["trade_order_id"],
                 "unknown_requires_reconciliation",
@@ -3155,6 +3202,8 @@ class TradeManager:
                         self._reconcile_trade(current["trade_id"])
                     except Exception as exc:  # noqa: BLE001
                         log.error("reconcile failed for %s: %s", current["trade_id"], exc)
+            if self.exits is not None:
+                self._path1_audit_orphans()
         finally:
             self._refresh_buy_block()
 
@@ -3173,6 +3222,8 @@ class TradeManager:
         if trade is None:
             return
         state = trade["trade_state"]
+        if self.exits is not None and self._path1_reconcile(trade):
+            return
         if state in ("stop_loss_executing", "exit_pending"):
             # Legacy Market Sell states — Market Sell path is disabled per §7.
             # Treat as unprotected: reconcile read-only, persist critical.
@@ -3680,6 +3731,14 @@ class TradeManager:
         self.store.update_trade_fields(trade["trade_id"], tp1_sold_qty=tp1, tp2_sold_qty=tp2, sl_executed_qty=sl)
 
     def _sold_for_kind(self, trade: dict[str, Any], kind: str) -> Decimal:
+        if self.exits is not None:
+            plan = self.exits.store.get(trade["trade_id"])
+            if plan is not None:
+                # Path 1: the exit plan is the single source of sold quantities.
+                if kind in ("tp1", "tp2"):
+                    return self.exits.tp_filled(plan, kind)
+                if kind == "stop_loss":
+                    return _dec(plan["sl_sold_qty"]) or Decimal("0")
         total = Decimal("0")
         covered_ids: set[str] = set()
         for order in self.store.list_trade_orders(trade["trade_id"], kind=kind):
@@ -3817,6 +3876,222 @@ class TradeManager:
             unsold_residual_reason=f"{target}: {reason}"[:500],
         )
 
+    # ===================================================================
+    # Path 1 exits (Toobit): native LIMIT TP1/TP2 + bot-managed stop-loss
+    # ===================================================================
+
+    def _path1_sizing_problem(
+        self,
+        intent: dict[str, Any],
+        entry_price: Decimal,
+        tp1_price: Decimal,
+        tp2_price: Decimal,
+        sl_price: Decimal,
+    ) -> str | None:
+        """D5: skip before entry unless both tranches clear minNotional at TP and SL."""
+
+        assert self.exits is not None
+        quote = _dec(intent.get("quote_amount")) or _dec(getattr(self.cfg, "order_quote_amount", None))
+        if quote is None or quote <= 0:
+            return "configured trade size is missing; refusing entry"
+        try:
+            filters = self.exits.adapter.get_symbol_filters(str(intent["symbol"]))
+        except Exception as exc:  # noqa: BLE001 - fail closed
+            return f"exchange filters unavailable for exit sizing: {exc}"
+        fee_rate = Decimal(str(getattr(self.cfg, "exit_fee_rate_estimate", 0.001)))
+        problem = path1.entry_sizing_problem(
+            quote_amount=quote,
+            entry_price=entry_price,
+            tp1_price=tp1_price,
+            tp2_price=tp2_price,
+            sl_price=sl_price,
+            filters=filters,
+            fee_rate=fee_rate,
+            tp1_pct=self.exits.tp1_pct,
+        )
+        if problem is None:
+            return None
+        need = path1.min_quote_for_split(
+            entry_price=entry_price, tp1_price=tp1_price, tp2_price=tp2_price, sl_price=sl_price,
+            filters=filters, fee_rate=fee_rate, tp1_pct=self.exits.tp1_pct,
+        )
+        # Informational only: the configured size is never raised automatically.
+        return f"signal skipped before entry: {problem} (about {need} {filters.quote_asset} would be needed)"
+
+    def _path1_settle_entry(self, trade: dict[str, Any], intent: dict[str, Any]) -> None:
+        """Entry → protection.  A partial fill cancels the unfilled rest first, then protects."""
+
+        state = trade["trade_state"]
+        intent_state = intent.get("state")
+        acquired = _dec(trade.get("acquired_base_qty")) or Decimal("0")
+        terminal = intent_state in TERMINAL_INTENT_STATES
+        if not terminal:
+            if state == "pending_entry" and intent_state in ("submitted", "open", "partially_filled", "reconciling"):
+                self.store.update_trade_state(trade["trade_id"], "entry_active", note="entry order is working")
+            if acquired > 0 and intent_state in ("open", "partially_filled"):
+                # One exit plan per trade: stop the entry growing, then protect
+                # exactly what was bought (D6 "partial entry fill").
+                if not self._cancel_entry_remainder(trade):
+                    self._record_error(trade, "partial entry: remainder cancel unconfirmed; retrying", "exchange")
+                    return
+                self._reconcile_entry_fills(self._refresh(trade))
+                refreshed = self._refresh(trade)
+                intent = self.store.get_intent(intent["intent_id"]) or intent
+                if int(intent.get("fill_sync_required") or 0) == 1:
+                    return
+                self.store.update_trade_state(
+                    trade["trade_id"], "position_open", note="partial entry: remainder cancelled; protecting fills"
+                )
+                self._path1_protect(self._refresh(refreshed))
+            elif intent_state == "planned" and state == "entry_active":
+                self.store.update_trade_state(
+                    trade["trade_id"],
+                    "needs_reconciliation",
+                    note="entry activated but no submission was claimed; operator review required",
+                )
+            return
+        if acquired > 0:
+            if state in ("pending_entry", "entry_active"):
+                self.store.update_trade_state(trade["trade_id"], "position_open", note="entry fills confirmed")
+            self._path1_protect(self._refresh(trade))
+            return
+        if intent_state in ("canceled", "canceled_local", "rejected", "failed"):
+            self.store.update_trade_state(
+                trade["trade_id"],
+                "closed",
+                note=f"entry intent {intent_state} with no fills; no position opened",
+                sl_state="dormant",
+            )
+        elif intent_state == "filled":
+            self.store.update_trade_state(
+                trade["trade_id"],
+                "needs_reconciliation",
+                note="entry reports filled but no fill records were persisted",
+            )
+
+    def _path1_protect(self, trade: dict[str, Any]) -> None:
+        assert self.exits is not None
+        acquired = _dec(trade.get("acquired_base_qty")) or Decimal("0")
+        if acquired <= 0:
+            self._record_error(trade, "no acquired quantity; cannot place exits", "runtime")
+            return
+        problem = self._exit_ladder_problem(trade)
+        if problem is not None:
+            self.store.update_trade_state(trade["trade_id"], "needs_reconciliation", note=f"exits not placed: {problem}")
+            self._refresh_buy_block()
+            return
+        base_fee = self._total_base_fees(trade)
+        if base_fee is None:
+            self._record_error(trade, "entry fee unknown; exits wait for fill/fee sync", "reconciliation")
+            self._refresh_buy_block()
+            return
+        try:
+            plan = self.exits.protect(
+                trade_id=trade["trade_id"],
+                signal_id=str(trade["signal_id"]),
+                symbol=str(trade["symbol"]),
+                executed_qty=acquired,
+                base_fee=base_fee,
+                tp1_price=_dec(trade["tp1_price"]) or Decimal("0"),
+                tp2_price=_dec(trade["tp2_price"]) or Decimal("0"),
+                sl_price=_dec(trade["sl_price"]) or Decimal("0"),
+            )
+        except Exception as exc:  # noqa: BLE001 - reconciliation retries; SL keeps being checked
+            self._record_error(trade, f"exit placement failed: {exc}", "exchange")
+            self.store.update_trade_state(trade["trade_id"], UNPROTECTED_CRITICAL, note=f"exits not placed: {exc}")
+            self._refresh_buy_block()
+            return
+        self._apply_plan(trade, plan)
+
+    def _path1_reconcile(self, trade: dict[str, Any]) -> bool:
+        """Handle a path-1 trade.  Returns False to let the generic entry code run."""
+
+        assert self.exits is not None
+        state = trade["trade_state"]
+        plan = self.exits.store.get(trade["trade_id"])
+        if plan is not None and state in (*PATH1_TRADE_STATES, UNPROTECTED_CRITICAL, "position_open"):
+            plan = self.exits.reconcile(trade["trade_id"])
+            if plan is not None:
+                self._apply_plan(trade, plan)
+            return True
+        if plan is None and state in (UNPROTECTED_CRITICAL, PATH1_EXITS_PLACING):
+            self._reconcile_entry_fills(trade)
+            self._path1_protect(self._refresh(trade))
+            return True
+        return False
+
+    def _apply_plan(self, trade: dict[str, Any], plan: dict[str, Any]) -> None:
+        """Mirror the exit plan onto the trade row (state + TP/SL quantities)."""
+
+        assert self.exits is not None
+        fields = {
+            "tp1_allocated_qty": _dec(plan["tp1_qty"]),
+            "tp2_allocated_qty": _dec(plan["tp2_qty"]),
+            "tp1_sold_qty": self.exits.tp_filled(plan, "tp1"),
+            "tp2_sold_qty": self.exits.tp_filled(plan, "tp2"),
+            "sl_executed_qty": _dec(plan["sl_sold_qty"]),
+        }
+        if plan.get("residual_qty") not in (None, "", "0"):
+            fields["unsold_residual_qty"] = _dec(plan["residual_qty"])
+            fields["unsold_residual_reason"] = "below exchange minimum after stop-loss"
+        if plan.get("last_error"):
+            fields["last_error"] = str(plan["last_error"])[:500]
+        self.store.update_trade_fields(trade["trade_id"], **fields)
+        target = _PLAN_TO_TRADE_STATE.get(str(plan["state"]))
+        current = self._refresh(trade)
+        if target and current.get("trade_state") != target:
+            sl_state = None
+            if plan["state"] == path1.SL_EXECUTING:
+                sl_state = "executing"
+            elif plan["state"] == path1.SL_FAILED:
+                sl_state = "failed"
+            elif plan["state"] == path1.CLOSED:
+                sl_state = "completed" if (_dec(plan["sl_sold_qty"]) or 0) > 0 else "dormant"
+            self.store.update_trade_state(
+                trade["trade_id"], target, note=f"path1 exit plan {plan['state']}", sl_state=sl_state
+            )
+        self._refresh_buy_block()
+
+    def _path1_unprotected(self, trade: dict[str, Any]) -> bool:
+        assert self.exits is not None
+        plan = self.exits.store.get(trade["trade_id"])
+        if plan is None:
+            return trade.get("trade_state") not in ("pending_entry", "entry_active")
+        return plan["state"] in (path1.UNPROTECTABLE, path1.SL_FAILED) or (
+            plan["state"] == path1.PLACING and self.exits.working_tp_qty(plan) <= 0
+        )
+
+    def _path1_audit_orphans(self) -> list[str]:
+        """D6: open orders that carry a bot client id but match no plan/intent are reported.
+
+        They are never cancelled or adopted automatically: without a durable
+        trade row the bot cannot know the signal's SL/TP ladder.
+        """
+
+        assert self.exits is not None
+        try:
+            known = self.exits.known_client_ids()
+            rows = self.store.db.conn.execute("SELECT client_order_id FROM order_intents").fetchall()
+            known |= {str(r[0]) for r in rows if r[0]}
+            orphans = self.exits.find_orphans(known, prefixes=("x", "tsi"))
+        except Exception as exc:  # noqa: BLE001 - audit only
+            log.warning("orphan-order audit failed: %s", exc)
+            return []
+        reported: list[str] = []
+        for order in orphans:
+            text = (
+                f"open {order.side} {order.order_type} {order.symbol} order {order.client_order_id} "
+                f"(qty {order.orig_qty} @ {order.price}) has a bot client id but no local trade; "
+                "left untouched — review manually"
+            )
+            self._notify_trade({"trade_id": "global", "symbol": order.symbol}, "EXIT_ORPHAN_ORDER", text)
+            reported.append(str(order.client_order_id))
+        return reported
+
+    def _notify_plan(self, plan: dict[str, Any], key: str, text: str) -> None:
+        trade = self.store.get_trade(str(plan.get("trade_id")))
+        self._notify_trade(trade or {"trade_id": plan.get("trade_id"), "symbol": plan.get("symbol")}, key, text)
+
     def _record_error(self, trade: dict[str, Any], message: str, category: str) -> None:
         retry = int(trade.get("retry_count") or 0) + 1
         self.store.update_trade_fields(
@@ -3834,6 +4109,9 @@ class TradeManager:
     def _notify_trade(self, trade: dict[str, Any] | None, event_key: str, text: str, **extra: Any) -> None:
         """Persist critical protection alerts as domain events; never blocks trading."""
         critical_keys = {
+            "EXIT_SL_FAILED",
+            "EXIT_UNPROTECTABLE",
+            "EXIT_TP_REJECTED",
             "SL_UNPROTECTED_CRITICAL",
             "OCO_INVARIANT_UNKNOWN",
             "OCO_INVARIANT_WOULD_VIOLATE",

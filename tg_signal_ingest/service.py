@@ -334,12 +334,12 @@ class IngestService:
         try:
             verified = await asyncio.to_thread(verifier)
         except Exception as exc:  # noqa: BLE001 - report, let the gate fail closed
-            log.error("MEXC readiness verification failed (%s)", exc.__class__.__name__)
+            log.error("exchange readiness verification failed (%s)", exc.__class__.__name__)
             return
         if not verified:
             # Owner policy: the startup account check is diagnostics only — it
             # is not a per-order gate; pause/emergency/BUY-block still apply.
-            log.error("MEXC account readiness could not be verified; recorded for diagnostics (not an order gate)")
+            log.error("exchange account readiness could not be verified; recorded for diagnostics (not an order gate)")
 
     async def _startup_boundary_snapshot(self) -> int | None:
         """Return the newest message identity visible before handlers start.

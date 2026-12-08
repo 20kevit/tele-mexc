@@ -35,6 +35,18 @@ LEGACY_PROXY_ENV = (
 MEXC_API_KEY_ENV = "MEXC_API_KEY"
 MEXC_API_SECRET_ENV = "MEXC_API_SECRET"
 MEXC_BASE_URL_ENV = "MEXC_BASE_URL"
+# Toobit credentials are read from the process environment (or the private
+# .env) ONLY - never from config.toml.  The key needs no withdrawal permission.
+TOOBIT_API_KEY_ENV = "TOOBIT_API_KEY"
+TOOBIT_API_SECRET_ENV = "TOOBIT_API_SECRET"
+TOOBIT_BASE_URL_ENV = "TOOBIT_BASE_URL"
+EXCHANGE_ENV = "EXCHANGE"
+TRADING_MODE_ENV = "EXCHANGE_MODE"  # not TRADING_MODE: that legacy name stays rejected
+LIVE_CONFIRM_ENV = "TOOBIT_LIVE_TRADING"
+#: Exact value the operator must set in ``TOOBIT_LIVE_TRADING`` to arm live mode.
+LIVE_CONFIRM_VALUE = "I_ACCEPT_REAL_ORDERS"
+SUPPORTED_EXCHANGES = ("toobit", "fake")
+TRADING_MODES = ("dry_run", "live")
 
 # Conservative software defaults, NOT user-approved financial recommendations.
 # Live trading always requires an explicit, separate user enablement step.
@@ -97,6 +109,11 @@ class TradingConfig:
     tp1_allocation_pct_of_acquired: float = 50.0
     tp2_allocation_pct_of_remaining: float = 100.0
     stop_loss_max_retries: int = 3
+    # Path 1 (Toobit): seconds between stop-loss sequence retries.
+    stop_loss_retry_backoff_s: tuple[float, ...] = (1.0, 2.0, 4.0, 8.0)
+    # Path 1 pre-entry sizing assumes the BUY fee is charged in the base asset
+    # at this rate (DEFAULT 0.1 %; set it to your Toobit fee tier).
+    exit_fee_rate_estimate: float = 0.001
     # Deprecated compatibility setting. The Stop-Loss activation trigger is
     # always exactly the configured Stop-Loss exit price; the only accepted
     # value is zero. A nonzero value is rejected during configuration loading.
@@ -139,6 +156,8 @@ class TradingConfig:
             "tp1_allocation_pct_of_acquired": self.tp1_allocation_pct_of_acquired,
             "tp2_allocation_pct_of_remaining": self.tp2_allocation_pct_of_remaining,
             "stop_loss_max_retries": self.stop_loss_max_retries,
+            "stop_loss_retry_backoff_s": list(self.stop_loss_retry_backoff_s),
+            "exit_fee_rate_estimate": self.exit_fee_rate_estimate,
             "stop_loss_trigger_offset_ticks": self.stop_loss_trigger_offset_ticks,
             "monitor_poll_interval_s": self.monitor_poll_interval_s,
             "monitor_max_retries": self.monitor_max_retries,
@@ -185,6 +204,50 @@ class ControlConfig:
 
 
 @dataclass
+class ToobitConfig:
+    api_key: str | None = None  # env TOOBIT_API_KEY only
+    api_secret: str | None = None  # env TOOBIT_API_SECRET only
+    base_url: str = "https://api.toobit.com"
+    recv_window_ms: int = 5000
+    timeout_s: float = 10.0
+
+    def __repr__(self) -> str:  # never print credentials
+        return (
+            f"ToobitConfig(base_url={self.base_url!r}, recv_window_ms={self.recv_window_ms}, "
+            f"credentials={'set' if self.api_key and self.api_secret else 'missing'})"
+        )
+
+
+@dataclass
+class ExchangeConfig:
+    """Exchange selection and the dry-run/live switch.
+
+    * ``name``: ``toobit`` (default) or ``fake`` (fully offline).  MEXC is retired.
+    * ``mode``: ``dry_run`` (default).  Toobit market data is real.  Every
+      order is validated with ``orderTest`` when keys are present, then
+      simulated on the local fake exchange.  ``live`` additionally needs
+      ``EXCHANGE_MODE=live`` + ``TOOBIT_LIVE_TRADING=I_ACCEPT_REAL_ORDERS`` and the startup live guard.
+    """
+
+    name: str = "toobit"
+    mode: str = "dry_run"
+    live_confirmation: str | None = None  # env TOOBIT_LIVE_TRADING
+    dry_run_quote_balance: float = 1000.0  # simulated USDT balance for dry-run
+    dry_run_state_file: str = "dry_run_exchange.json"  # inside data_dir; survives restarts
+    #: Symbols for the startup "50/50 split possible" check (live mode only).
+    live_check_symbols: tuple[str, ...] = ("BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT")
+    toobit: ToobitConfig = field(default_factory=ToobitConfig)
+
+    @property
+    def live_requested(self) -> bool:
+        return self.mode == "live"
+
+    @property
+    def live_confirmed(self) -> bool:
+        return self.live_requested and self.live_confirmation == LIVE_CONFIRM_VALUE
+
+
+@dataclass
 class AppConfig:
     api_id: int | None = None
     api_hash: str | None = None
@@ -209,6 +272,7 @@ class AppConfig:
     media_dir: Path = field(default_factory=lambda: PROJECT_ROOT / "data" / "media")
 
     mexc: MexcConfig = field(default_factory=MexcConfig)
+    exchange: ExchangeConfig = field(default_factory=ExchangeConfig)
     trading: TradingConfig = field(default_factory=TradingConfig)
     control: ControlConfig = field(default_factory=ControlConfig)
 
@@ -358,8 +422,82 @@ def load_config(
 
     _validate(cfg, require_credentials=require_credentials)
     _load_mexc_and_trading(cfg, toml, env)
+    _load_exchange(cfg, toml, env)
     _load_control(cfg, toml, env)
     return cfg
+
+
+def _load_exchange(cfg: AppConfig, toml: dict[str, object], env: dict[str, str]) -> None:
+    raw = toml.get("exchange", {})
+    ex_raw: dict[str, object] = dict(raw) if isinstance(raw, dict) else {}
+    x = cfg.exchange
+    for forbidden in ("api_key", "api_secret", "toobit_api_key", "toobit_api_secret"):
+        if forbidden in ex_raw or forbidden in toml:
+            raise ConfigError(
+                f"{forbidden} must not be stored in config.toml; set TOOBIT_API_KEY / TOOBIT_API_SECRET "
+                "in the environment or the private .env"
+            )
+    name = str(env.get(EXCHANGE_ENV) or ex_raw.get("name") or x.name).strip().lower()
+    if name == "mexc":
+        raise ConfigError("MEXC is retired; set EXCHANGE=toobit (or fake for an offline dry-run)")
+    if name not in SUPPORTED_EXCHANGES:
+        raise ConfigError(f"exchange must be one of {', '.join(SUPPORTED_EXCHANGES)}")
+    x.name = name
+    mode = str(env.get(TRADING_MODE_ENV) or ex_raw.get("mode") or x.mode).strip().lower().replace("-", "_")
+    if mode not in TRADING_MODES:
+        raise ConfigError("trading mode must be dry_run or live")
+    x.mode = mode
+    confirm = env.get(LIVE_CONFIRM_ENV)
+    x.live_confirmation = confirm.strip() if confirm and confirm.strip() else None
+    balance = ex_raw.get("dry_run_quote_balance")
+    if balance not in (None, ""):
+        try:
+            value = float(str(balance))
+        except ValueError as exc:
+            raise ConfigError("exchange.dry_run_quote_balance must be a number") from exc
+        if not math.isfinite(value) or value < 0:
+            raise ConfigError("exchange.dry_run_quote_balance must be a finite, non-negative number")
+        x.dry_run_quote_balance = value
+    state_file = ex_raw.get("dry_run_state_file")
+    if isinstance(state_file, str) and state_file.strip():
+        x.dry_run_state_file = state_file.strip()
+    symbols = ex_raw.get("live_check_symbols")
+    if isinstance(symbols, list) and symbols:
+        x.live_check_symbols = tuple(str(sym).strip().upper() for sym in symbols if str(sym).strip())
+
+    t = x.toobit
+    key = env.get(TOOBIT_API_KEY_ENV)
+    secret = env.get(TOOBIT_API_SECRET_ENV)
+    t.api_key = key.strip() if key and key.strip() else None
+    t.api_secret = secret.strip() if secret and secret.strip() else None
+    base = env.get(TOOBIT_BASE_URL_ENV) or ex_raw.get("toobit_base_url")
+    if base:
+        base = str(base).strip()
+        if not base.startswith("https://"):
+            raise ConfigError("toobit base URL must be an https:// URL")
+        t.base_url = base.rstrip("/")
+    recv = ex_raw.get("toobit_recv_window_ms")
+    if recv not in (None, ""):
+        if not isinstance(recv, int) or isinstance(recv, bool) or not 0 < recv <= 60000:
+            raise ConfigError("exchange.toobit_recv_window_ms must be an integer in (0, 60000]")
+        t.recv_window_ms = recv
+    timeout = ex_raw.get("toobit_timeout_s")
+    if timeout not in (None, ""):
+        if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or not 0 < float(timeout) <= 60:
+            raise ConfigError("exchange.toobit_timeout_s must be a number in (0, 60]")
+        t.timeout_s = float(timeout)
+
+    tr_raw = toml.get("trading", {})
+    trading_raw: dict[str, object] = dict(tr_raw) if isinstance(tr_raw, dict) else {}
+    fee = env.get("TRADING_EXIT_FEE_RATE_ESTIMATE") or trading_raw.get("exit_fee_rate_estimate")
+    if fee not in (None, ""):
+        try:
+            fee_value = float(str(fee))
+        except ValueError as exc:
+            raise ConfigError("exit_fee_rate_estimate must be a number") from exc
+        if not math.isfinite(fee_value) or not 0 <= fee_value < 0.05:
+            raise ConfigError("exit_fee_rate_estimate must be in [0, 0.05)")
+        cfg.trading.exit_fee_rate_estimate = fee_value
 
 
 def _optional_env(env: dict[str, str], toml: dict[str, object], env_key: str, cfg_key: str) -> str | None:

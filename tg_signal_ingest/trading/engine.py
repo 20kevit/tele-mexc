@@ -25,20 +25,21 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from ..config import AppConfig
-from ..mexc.errors import (
+from ..exchange.base import ExchangeAdapter
+from ..exchange.errors import (
     AccidentalOrderRiskError,
-    MexcDuplicateOrder,
-    MexcError,
-    MexcNetworkError,
-    MexcOrderNotFound,
-    MexcOrderStateUncertain,
-    MexcRateLimitError,
-    MexcServerError,
-    MexcTimestampError,
-    MexcUnexpectedResponse,
-    MexcWafError,
+    ExchangeDuplicateOrder,
+    ExchangeError,
+    ExchangeNetworkError,
+    ExchangeOrderNotFound,
+    ExchangeOrderStateUncertain,
+    ExchangeRateLimitError,
+    ExchangeServerError,
+    ExchangeTimestampError,
+    ExchangeUnexpectedResponse,
+    ExchangeWafError,
+    SymbolValidationError,
 )
-from ..mexc.symbols import SymbolValidationError
 from ..repository import QueueItem, Repository
 from ..telemetry import (
     SLOW_LOCK_HOLD_MS,
@@ -246,6 +247,17 @@ class TradingEngine:
 
         self._mexc_verified = bool(verified)
 
+    def _endpoint(self, operation: str, mexc_path: str) -> str:
+        """Endpoint label for evidence/logs: venue-specific for neutral adapters.
+
+        Only the retired MEXC client still reports its ``/api/v3`` paths.
+        """
+
+        label = getattr(self.client, "endpoint_label", None)
+        if isinstance(self.client, ExchangeAdapter) and callable(label):
+            return str(label(operation))
+        return mexc_path
+
     def verify_mexc_readiness(self) -> bool:
         """Read-only account check used once at service startup.
 
@@ -259,7 +271,7 @@ class TradingEngine:
         try:
             parse_account(self.client.account(), fetched_at=self._monotonic())
         except Exception as exc:  # noqa: BLE001 - unreadable credentials fail closed
-            log.error("MEXC account readiness check failed (%s)", exc.__class__.__name__)
+            log.error("exchange account readiness check failed (%s)", exc.__class__.__name__)
             self.mark_mexc_verified(False)
             return False
         self.mark_mexc_verified(True)
@@ -767,7 +779,7 @@ class TradingEngine:
         if self._price_provider is not None:
             try:
                 return Decimal(str(self._price_provider(signal.symbol)))
-            except (InvalidOperation, TypeError, ValueError, MexcError):
+            except (InvalidOperation, TypeError, ValueError, ExchangeError):
                 return None
         if self.client is None or not signal.symbol:
             return None
@@ -788,11 +800,11 @@ class TradingEngine:
             if price is None:
                 return None
             value = Decimal(str(price))
-        except (MexcRateLimitError, MexcWafError):
+        except (ExchangeRateLimitError, ExchangeWafError):
             # Let the caller distinguish throttling from an ordinary missing
             # price so it can honor Retry-After instead of polling again.
             raise
-        except (MexcError, InvalidOperation, TypeError, ValueError):
+        except (ExchangeError, InvalidOperation, TypeError, ValueError):
             return None
         return value if value.is_finite() and value > 0 else None
 
@@ -1301,7 +1313,7 @@ class TradingEngine:
             return
         try:
             result = verify(symbol=protection["symbol"], order_id=str(order_id))
-        except MexcError as exc:
+        except ExchangeError as exc:
             self.store.update_protection(
                 intent_id,
                 status="unverified",
@@ -1423,7 +1435,7 @@ class TradingEngine:
             with self.evidence.operation(
                 operation_type="place_order",
                 purpose="entry_submission",
-                endpoint="/api/v3/order",
+                endpoint=self._endpoint("place_order", "/api/v3/order"),
                 correlation_id=intent_id,
                 signal_id=intent.get("signal_id"),
                 intent_id=intent_id,
@@ -1434,15 +1446,15 @@ class TradingEngine:
                 response = self.client.place_order(**payload)
                 op.succeed(response)
         except (
-            MexcDuplicateOrder,
-            MexcNetworkError,
-            MexcServerError,
-            MexcUnexpectedResponse,
-            MexcRateLimitError,
-            MexcWafError,
-            MexcTimestampError,  # timestamp drift -> uncertain; never auto-retry
-            MexcOrderStateUncertain,  # -2011/-2013 on a create: never a rejection
-            MexcOrderNotFound,  # e.g. a CLI backend losing sight right after submit
+            ExchangeDuplicateOrder,
+            ExchangeNetworkError,
+            ExchangeServerError,
+            ExchangeUnexpectedResponse,
+            ExchangeRateLimitError,
+            ExchangeWafError,
+            ExchangeTimestampError,  # timestamp drift -> uncertain; never auto-retry
+            ExchangeOrderStateUncertain,  # -2011/-2013 on a create: never a rejection
+            ExchangeOrderNotFound,  # e.g. a CLI backend losing sight right after submit
         ) as exc:
             self.store.transition_intent(
                 intent_id,
@@ -1457,7 +1469,7 @@ class TradingEngine:
                     status="unknown_requires_reconciliation",
                     last_error=str(exc)[:500],
                 )
-        except MexcError as exc:
+        except ExchangeError as exc:
             self.store.transition_intent(
                 intent_id,
                 "rejected",
@@ -1545,7 +1557,7 @@ class TradingEngine:
             "operation_type": "account",
             "operation_class": "read",
             "purpose": "balance_preflight",
-            "endpoint": "/api/v3/account",
+            "endpoint": self._endpoint("account", "/api/v3/account"),
         }
         if intent is not None:
             context.update(
@@ -1557,7 +1569,7 @@ class TradingEngine:
         with self.evidence.operation(**context) as op:
             try:
                 raw = client.account()
-            except MexcTimestampError:
+            except ExchangeTimestampError:
                 if getattr(client, "retries_timestamp_reads", False):
                     # The REST client already refreshed the server clock and
                     # retried this read-only request once.  Do not stack a
@@ -1599,7 +1611,7 @@ class TradingEngine:
             )
         except BalanceError as exc:
             return str(exc)
-        except MexcError as exc:
+        except ExchangeError as exc:
             return f"balance query failed ({exc.__class__.__name__}): {exc}"
         return None
 
@@ -1621,11 +1633,11 @@ class TradingEngine:
         if intent.get("state") not in ("open", "partially_filled", "submitted"):
             return
         with (
-            contextlib.suppress(MexcOrderNotFound),
+            contextlib.suppress(ExchangeOrderNotFound),
             self.evidence.operation(
                 operation_type="cancel_order",
                 purpose="cancel_entry_intent",
-                endpoint="/api/v3/order",
+                endpoint=self._endpoint("cancel_order", "/api/v3/order"),
                 correlation_id=intent["intent_id"],
                 signal_id=intent.get("signal_id"),
                 intent_id=intent["intent_id"],
@@ -1657,7 +1669,7 @@ class TradingEngine:
         with self.evidence.operation(
             operation_type="cancel_order",
             purpose="cancel_trade_order",
-            endpoint="/api/v3/order",
+            endpoint=self._endpoint("cancel_order", "/api/v3/order"),
             correlation_id=str(order.get("trade_id") or order["trade_order_id"]),
             trade_id=order.get("trade_id"),
             trade_order_id=order["trade_order_id"],
@@ -1704,7 +1716,7 @@ class TradingEngine:
         with self.evidence.operation(
             operation_type="place_order",
             purpose=f"exit_submission:{kind or 'take_profit'}",
-            endpoint="/api/v3/order",
+            endpoint=self._endpoint("place_order", "/api/v3/order"),
             correlation_id=str(trade.get("trade_id")),
             trade_id=trade.get("trade_id"),
             trade_order_id=trade_order_id,
@@ -1794,7 +1806,7 @@ class TradingEngine:
         with self.evidence.operation(
             operation_type="place_oco",
             purpose=f"oco_exit:{kind or 'take_profit'}",
-            endpoint="/api/v3/order/oco",
+            endpoint=self._endpoint("place_oco", "/api/v3/order/oco"),
             correlation_id=str(trade.get("trade_id")),
             trade_id=trade.get("trade_id"),
             trade_order_id=trade_order_id,
@@ -1847,7 +1859,7 @@ class TradingEngine:
         with self.evidence.operation(
             operation_type="query_trade_order",
             purpose="exit_order_status",
-            endpoint="/api/v3/order",
+            endpoint=self._endpoint("query_trade_order", "/api/v3/order"),
             correlation_id=str(order.get("trade_id") or order["trade_order_id"]),
             trade_id=order.get("trade_id"),
             trade_order_id=order["trade_order_id"],
@@ -1866,7 +1878,7 @@ class TradingEngine:
                     order_id=exchange_id,
                     orig_client_order_id=client_order_id if not exchange_id else None,
                 )
-            except MexcOrderNotFound as exc:
+            except ExchangeOrderNotFound as exc:
                 op.succeed({"status": "NOT_FOUND", "code": exc.code})
                 return {
                     "state": "NOT_FOUND",
@@ -1901,11 +1913,11 @@ class TradingEngine:
         client = self._live_client()
         all_orders = getattr(client, "all_orders", None)
         if all_orders is None:
-            raise MexcUnexpectedResponse("MEXC client does not expose allOrders")
+            raise ExchangeUnexpectedResponse("exchange client does not expose allOrders")
         with self.evidence.operation(
             operation_type="query_all_orders",
             purpose="oco_child_discovery",
-            endpoint="/api/v3/allOrders",
+            endpoint=self._endpoint("query_all_orders", "/api/v3/allOrders"),
             correlation_id=str(trade.get("trade_id")) if trade else trade_order_id,
             trade_id=trade.get("trade_id") if trade else None,
             trade_order_id=trade_order_id,
@@ -1939,11 +1951,11 @@ class TradingEngine:
         client = self._live_client()
         my_trades = getattr(client, "my_trades", None)
         if my_trades is None:
-            raise MexcUnexpectedResponse("MEXC client does not expose myTrades")
+            raise ExchangeUnexpectedResponse("exchange client does not expose myTrades")
         with self.evidence.operation(
             operation_type="query_my_trades",
             purpose="oco_child_fees",
-            endpoint="/api/v3/myTrades",
+            endpoint=self._endpoint("query_my_trades", "/api/v3/myTrades"),
             correlation_id=str(trade.get("trade_id")) if trade else exchange_order_id,
             trade_id=trade.get("trade_id") if trade else None,
             symbol=symbol,
@@ -1971,7 +1983,7 @@ class TradingEngine:
             with self.evidence.operation(
                 operation_type="cancel_order",
                 purpose="cancel_signal",
-                endpoint="/api/v3/order",
+                endpoint=self._endpoint("cancel_order", "/api/v3/order"),
                 correlation_id=intent_id,
                 signal_id=intent.get("signal_id"),
                 intent_id=intent_id,
@@ -1991,10 +2003,10 @@ class TradingEngine:
                         orig_client_order_id=intent.get("client_order_id"),
                     )
                 )
-        except MexcOrderNotFound:
+        except ExchangeOrderNotFound:
             self.reconcile_intent_if_due(intent_id, notify=False, urgent_after_cancel=True)
             return
-        except MexcError as exc:
+        except ExchangeError as exc:
             self.store.audit(
                 intent_id,
                 "mexc_request",
@@ -2123,7 +2135,7 @@ class TradingEngine:
             with self.evidence.operation(
                 operation_type="query_order",
                 purpose="entry_reconciliation",
-                endpoint="/api/v3/order",
+                endpoint=self._endpoint("query_order", "/api/v3/order"),
                 correlation_id=intent_id,
                 signal_id=intent.get("signal_id"),
                 intent_id=intent_id,
@@ -2142,11 +2154,11 @@ class TradingEngine:
                         order_id=intent.get("exchange_order_id"),
                         orig_client_order_id=intent.get("client_order_id"),
                     )
-                except MexcOrderNotFound:
+                except ExchangeOrderNotFound:
                     op.succeed({"status": "NOT_FOUND"})
                     raise
                 op.succeed(raw)
-        except MexcOrderNotFound as exc:
+        except ExchangeOrderNotFound as exc:
             outcome = "not_found"
             error_code = getattr(exc, "code", None) or -2011
             # -2011/-2013 can be a live order that is not query-visible yet, or
@@ -2175,7 +2187,7 @@ class TradingEngine:
             result = self.store.get_intent(intent_id)
             assert result is not None
             return result
-        except MexcTimestampError as exc:
+        except ExchangeTimestampError as exc:
             outcome = "ambiguous"
             self.store.transition_intent(
                 intent_id,
@@ -2194,7 +2206,7 @@ class TradingEngine:
             result = self.store.get_intent(intent_id)
             assert result is not None
             return result
-        except (MexcNetworkError, MexcUnexpectedResponse, MexcServerError) as exc:
+        except (ExchangeNetworkError, ExchangeUnexpectedResponse, ExchangeServerError) as exc:
             self.store.record_reconciliation(
                 intent_id=intent_id,
                 client_order_id=intent.get("client_order_id"),
@@ -2316,7 +2328,7 @@ class TradingEngine:
             return False, "client does not expose myTrades"
         try:
             trades = client.my_trades(symbol=intent["symbol"], order_id=order_id, limit=1000)
-        except MexcError as exc:
+        except ExchangeError as exc:
             return False, f"{exc.__class__.__name__}: {exc}"
         if not isinstance(trades, list):
             return False, "myTrades response was not a list"
