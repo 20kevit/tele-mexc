@@ -4,66 +4,84 @@ Classification follows the official error-code documentation:
 - HTTP 4XX family with documented codes (signature, timestamp, perms, symbol...)
 - HTTP 403 -> WAF, HTTP 429/418 -> rate limit (Retry-After honoured)
 - HTTP 5XX -> server errors; outcome may still have succeeded (for trades)
+
+RETIRED (Toobit migration): MEXC is no longer a supported live venue.  Every
+class here subclasses its exchange-neutral counterpart in
+``tg_signal_ingest.exchange.errors`` so strategy code can catch neutral names
+while legacy ``MexcX`` raise/catch sites and tests keep working.
 """
 
 from __future__ import annotations
 
+from ..exchange.errors import AccidentalOrderRiskError as _NeutralAccidentalOrderRiskError  # noqa: F401
+from ..exchange.errors import (
+    ExchangeAuthError,
+    ExchangeClockError,
+    ExchangeClockUnavailable,
+    ExchangeConfigError,
+    ExchangeDuplicateOrder,
+    ExchangeError,
+    ExchangeInsufficientBalance,
+    ExchangeNetworkError,
+    ExchangeOrderNotFound,
+    ExchangeOrderRejected,
+    ExchangeOrderStateUncertain,
+    ExchangePermissionError,
+    ExchangePrecisionError,
+    ExchangeRateLimitError,
+    ExchangeServerError,
+    ExchangeSymbolError,
+    ExchangeTimestampError,
+    ExchangeUnexpectedResponse,
+    ExchangeWafError,
+)
 
-class MexcError(Exception):
-    """Base class: message is safe to log (never contains secrets)."""
 
-    def __init__(self, message: str, *, http_status: int | None = None, code: int | None = None):
-        super().__init__(message)
-        self.http_status = http_status
-        self.code = code
-        self.cooldown_set_s: float | None = None
+class MexcError(ExchangeError):
+    """Base class: message is safe to log (never contains secrets).
+
+    Constructor signature (``message, *, http_status, code``) and the
+    ``cooldown_set_s`` attribute are inherited from ``ExchangeError``.
+    """
 
 
-class MexcConfigError(MexcError):
+class MexcConfigError(ExchangeConfigError, MexcError):
     """Missing/invalid client configuration or credentials."""
 
 
-class MexcAuthError(MexcError):
+class MexcAuthError(ExchangeAuthError, MexcError):
     """Invalid key/secret or bad signature parameters."""
 
 
-class MexcPermissionError(MexcError):
+class MexcPermissionError(ExchangePermissionError, MexcError):
     """Key lacks the required permission (700007, 401 No authority...)."""
 
 
-class MexcSymbolError(MexcError):
+class MexcSymbolError(ExchangeSymbolError, MexcError):
     """Symbol invalid / not tradable / suspended (10007, 30014, 30016...)."""
 
 
-class MexcPrecisionError(MexcError):
+class MexcPrecisionError(ExchangePrecisionError, MexcError):
     """Quantity/price precision or min/max violation (10096, 10097, 30002...)."""
 
 
-class MexcInsufficientBalance(MexcError):
+class MexcInsufficientBalance(ExchangeInsufficientBalance, MexcError):
     """Insufficient balance / position (10101, 30004, 30005)."""
 
 
-class MexcRateLimitError(MexcError):
+class MexcRateLimitError(ExchangeRateLimitError, MexcError):
     """429 (with Retry-After seconds) or repeated 403 escalation."""
 
-    def __init__(self, message: str, *, retry_after_s: float | None = None, **kw):
-        super().__init__(message, **kw)
-        self.retry_after_s = retry_after_s
 
-
-class MexcWafError(MexcError):
+class MexcWafError(ExchangeWafError, MexcError):
     """HTTP 403 WAF / 418 auto-ban; stop and back off, never fight it."""
 
-    def __init__(self, message: str, *, retry_after_s: float | None = None, **kw):
-        super().__init__(message, **kw)
-        self.retry_after_s = retry_after_s
 
-
-class MexcTimestampError(MexcError):
+class MexcTimestampError(ExchangeTimestampError, MexcError):
     """Timestamp outside recvWindow (700003/10073); needs clock check."""
 
 
-class MexcClockError(MexcError):
+class MexcClockError(ExchangeClockError, MexcError):
     """Local exchange-clock synchronization problem.
 
     Raised *before* a signed write is sent when no trustworthy fresh server
@@ -73,31 +91,31 @@ class MexcClockError(MexcError):
     """
 
 
-class MexcClockUnavailable(MexcClockError):
+class MexcClockUnavailable(ExchangeClockUnavailable, MexcClockError):
     """No recent, low-RTT server-time sample is available."""
 
 
-class MexcNetworkError(MexcError):
+class MexcNetworkError(ExchangeNetworkError, MexcError):
     """Timeout, DNS, connection reset — request MAY have been sent."""
 
 
-class MexcServerError(MexcError):
+class MexcServerError(ExchangeServerError, MexcError):
     """HTTP 5xx — outcome ambiguous; for orders, reconcile before retrying."""
 
 
-class MexcUnexpectedResponse(MexcError):
+class MexcUnexpectedResponse(ExchangeUnexpectedResponse, MexcError):
     """Malformed JSON / unexpected response shape."""
 
 
-class MexcOrderRejected(MexcError):
+class MexcOrderRejected(ExchangeOrderRejected, MexcError):
     """Exchange-level order rejection (terminal, not retryable)."""
 
 
-class MexcOrderNotFound(MexcError):
+class MexcOrderNotFound(ExchangeOrderNotFound, MexcError):
     """-2011/-2013 order query or cancel target is not currently visible."""
 
 
-class MexcOrderStateUncertain(MexcError):
+class MexcOrderStateUncertain(ExchangeOrderStateUncertain, MexcError):
     """A *create-order* response said the order was not visible.
 
     ``-2011``/``-2013`` are definitive "not currently visible" answers to a
@@ -109,8 +127,9 @@ class MexcOrderStateUncertain(MexcError):
     """
 
 
-class AccidentalOrderRiskError(MexcError):
-    """Internal guard: a code path attempted a live order without authorization."""
+# Local engine guard, not an exchange error: the neutral class *is* the class,
+# so ``pytest.raises`` / ``except`` with either import path match identically.
+AccidentalOrderRiskError = _NeutralAccidentalOrderRiskError
 
 
 class MexcCliError(MexcConfigError):
@@ -137,17 +156,13 @@ class MexcCliConfirmationRequired(MexcOrderRejected):
     """
 
 
-class MexcDuplicateOrder(MexcOrderRejected):
+class MexcDuplicateOrder(ExchangeDuplicateOrder, MexcOrderRejected):
     """The CLI reported a duplicate ``clientOrderId``.
 
     The previous placement reached the exchange, so the outcome is ambiguous
     from the caller's point of view and must be reconciled, never retried under
     a new id.
     """
-
-    def __init__(self, message: str, *, client_order_id: str | None = None, **kw):
-        super().__init__(message, **kw)
-        self.client_order_id = client_order_id
 
 
 # convenience classifiers -------------------------------------------------------------

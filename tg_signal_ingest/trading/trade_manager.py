@@ -42,19 +42,19 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from ..locking import KeyedRLockPool
-from ..mexc.errors import (
-    MexcAuthError,
-    MexcConfigError,
-    MexcDuplicateOrder,
-    MexcNetworkError,
-    MexcOrderNotFound,
-    MexcOrderStateUncertain,
-    MexcPermissionError,
-    MexcPrecisionError,
-    MexcRateLimitError,
-    MexcServerError,
-    MexcSymbolError,
-    MexcUnexpectedResponse,
+from ..exchange.errors import (
+    ExchangeAuthError,
+    ExchangeConfigError,
+    ExchangeDuplicateOrder,
+    ExchangeNetworkError,
+    ExchangeOrderNotFound,
+    ExchangeOrderStateUncertain,
+    ExchangePermissionError,
+    ExchangePrecisionError,
+    ExchangeRateLimitError,
+    ExchangeServerError,
+    ExchangeSymbolError,
+    ExchangeUnexpectedResponse,
 )
 from ..telemetry import SLOW_LOCK_HOLD_MS, SLOW_LOCK_WAIT_MS, level_for
 from .domain_events import DomainEventConflict, build_domain_event
@@ -163,13 +163,13 @@ TERMINAL_ORDER_STATES = ("filled", "canceled", "rejected")
 # Write failures that do not prove the request was rejected.  They must never
 # be followed by an automatic resubmission of a *different* client order id.
 _UNCERTAIN_ERRORS = (
-    MexcNetworkError,
-    MexcUnexpectedResponse,
-    MexcServerError,
-    MexcRateLimitError,
+    ExchangeNetworkError,
+    ExchangeUnexpectedResponse,
+    ExchangeServerError,
+    ExchangeRateLimitError,
     # -2011/-2013 answering a create request: the order may have landed.
-    MexcOrderStateUncertain,
-    MexcOrderNotFound,
+    ExchangeOrderStateUncertain,
+    ExchangeOrderNotFound,
 )
 
 
@@ -201,13 +201,13 @@ def _is_retryable_oco_error(exc: BaseException) -> bool:
     if isinstance(
         exc,
         (
-            MexcPrecisionError,
-            MexcSymbolError,
-            MexcPermissionError,
-            MexcConfigError,
-            MexcAuthError,
-            MexcOrderNotFound,
-            MexcOrderStateUncertain,
+            ExchangePrecisionError,
+            ExchangeSymbolError,
+            ExchangePermissionError,
+            ExchangeConfigError,
+            ExchangeAuthError,
+            ExchangeOrderNotFound,
+            ExchangeOrderStateUncertain,
         ),
     ):
         return False
@@ -2633,7 +2633,7 @@ class TradeManager:
                 kind=target,
                 trade_order_id=order["trade_order_id"],
             )
-        except MexcDuplicateOrder as exc:
+        except ExchangeDuplicateOrder as exc:
             self.store.transition_trade_order(
                 order["trade_order_id"],
                 "unknown_requires_reconciliation",
