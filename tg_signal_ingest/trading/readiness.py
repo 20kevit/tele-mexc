@@ -24,7 +24,7 @@ FAIL = "FAIL"
 WARN = "WARN"
 NOT_VERIFIED = "NOT_VERIFIED"
 
-LATEST_MIGRATION = 25
+LATEST_MIGRATION = 26
 RECONCILIATION_BLOCKING_STATES = ("submitting", "reconciling", "unknown_requires_reconciliation")
 UNPROTECTED_TRADE_STATES = ("needs_reconciliation", "unprotected_critical")
 
@@ -107,7 +107,7 @@ class ReadinessReport:
 
     def render(self) -> str:
         widths = max((len(check.name) for check in self.checks), default=10)
-        lines = ["Tele-MEXC first-startup readiness (no exchange writes)", ""]
+        lines = ["Tele-MEXC (Toobit) first-startup readiness (no exchange writes)", ""]
         for check in self.checks:
             lines.append(f"[{check.status:<12}] {check.name:<{widths}}  {check.detail}")
         lines.append("")
@@ -218,22 +218,7 @@ def build_readiness_report(
         )
     else:
         report.add("fixed quote amount", FAIL, "order_quote_amount must be positive")
-    if cfg.mexc.api_key and cfg.mexc.api_secret:
-        report.add("MEXC REST credentials", PASS, "configured (values not printed)")
-    else:
-        report.add("MEXC REST credentials", FAIL, "MEXC_API_KEY/MEXC_API_SECRET are missing")
-    if cfg.mexc.cli_enabled:
-        report.add("MEXC CLI writes", PASS, "enabled")
-    else:
-        report.add("MEXC CLI writes", FAIL, "[mexc_cli] enabled must be true for automatic Spot writes")
-    if cfg.mexc.cli_confirm_noninteractive_writes:
-        report.add("CLI non-interactive writes", PASS, "armed")
-    else:
-        report.add(
-            "CLI non-interactive writes",
-            FAIL,
-            "explicit confirm_noninteractive_writes=false makes every write fail closed",
-        )
+    _exchange_config_checks(cfg, report)
 
     # ---------------------------------------------------------------- owners
     control = cfg.control
@@ -457,6 +442,81 @@ def build_readiness_report(
     return report
 
 
+def _exchange_config_checks(cfg: AppConfig, report: ReadinessReport) -> None:
+    """Offline exchange configuration facts (Toobit; MEXC is retired)."""
+
+    x = cfg.exchange
+    report.add("exchange", PASS, f"{x.name} (MEXC retired)")
+    creds = bool(x.toobit.api_key and x.toobit.api_secret)
+    if x.live_requested:
+        if x.live_confirmed:
+            report.add(
+                "trading mode",
+                WARN,
+                "LIVE requested and confirmed; the startup live guard still has to pass before any real order",
+            )
+        else:
+            report.add(
+                "trading mode",
+                FAIL,
+                "EXCHANGE_MODE=live but TOOBIT_LIVE_TRADING is not set to the exact confirmation value; "
+                "startup will refuse",
+            )
+    else:
+        report.add("trading mode", PASS, "dry-run: Toobit reads + orderTest, fills simulated locally; no real orders")
+    if x.name == "toobit":
+        if creds:
+            report.add(
+                "Toobit API credentials",
+                PASS,
+                "configured from the environment (values not printed); the key must NOT have withdrawal permission",
+            )
+        elif x.live_requested:
+            report.add("Toobit API credentials", FAIL, "TOOBIT_API_KEY/TOOBIT_API_SECRET are missing")
+        else:
+            report.add(
+                "Toobit API credentials",
+                WARN,
+                "missing: dry-run still works from public market data, but orders are not validated by orderTest",
+            )
+    amount = float(cfg.trading.order_quote_amount or 0)
+    if 0 < amount < 12:
+        report.add(
+            "trade size vs. TP1/TP2 split",
+            WARN,
+            f"{amount:g} USDT is below the ~12-15 USDT realistic minimum; each 50% tranche must clear minNotional "
+            "at its TP and at the SL, so most signals will be skipped (3 USDT skips every signal)",
+        )
+    elif amount >= 12:
+        report.add("trade size vs. TP1/TP2 split", PASS, f"{amount:g} USDT (verified per signal before entry)")
+
+
+def _toobit_network_checks(cfg: AppConfig, report: ReadinessReport, *, network: bool) -> None:
+    if not network:
+        report.add(
+            "Toobit read-only access",
+            NOT_VERIFIED,
+            "offline report; run with --network to check server time, exchangeInfo and (with keys) the account",
+        )
+        return
+    try:
+        from ..exchange.toobit import ToobitSpotAdapter
+
+        t = cfg.exchange.toobit
+        adapter = ToobitSpotAdapter(
+            t.api_key, t.api_secret, base_url=t.base_url, recv_window_ms=t.recv_window_ms, timeout_s=t.timeout_s,
+            live_writes_enabled=False,
+        )
+        filters = adapter.get_symbol_filters("BTCUSDT")
+        detail = f"exchangeInfo ok (BTCUSDT step {filters.step_size}, minNotional {filters.min_notional})"
+        if adapter.has_credentials:
+            balances = adapter.get_balances()
+            detail += f"; signed account read ok ({len(balances)} balances)"
+        report.add("Toobit read-only access", PASS, detail)
+    except Exception as exc:  # noqa: BLE001 - readiness must report, not crash
+        report.add("Toobit read-only access", FAIL, f"check failed ({exc.__class__.__name__})")
+
+
 def _network_checks(
     cfg: AppConfig,
     report: ReadinessReport,
@@ -465,8 +525,13 @@ def _network_checks(
     cli_checker: Any | None,
     account_checker: Any | None,
 ) -> None:
-    """Read-only CLI/account checks.  Never submits or cancels anything."""
+    """Read-only exchange/Telegram checks.  Never submits or cancels anything."""
 
+    if getattr(cfg, "exchange", None) is not None and cfg.exchange.name in ("toobit", "fake"):
+        if cfg.exchange.name == "toobit":
+            _toobit_network_checks(cfg, report, network=network)
+        _telegram_check(cfg, report, network=network)
+        return
     if cli_checker is not None:
         try:
             result = cli_checker()
@@ -553,6 +618,18 @@ def _network_checks(
         except Exception as exc:  # noqa: BLE001
             report.add("REST/CLI account consistency", FAIL, f"check failed ({exc.__class__.__name__})")
 
+    _telegram_check(cfg, report, network=network)
+
+
+def _telegram_check(cfg: AppConfig, report: ReadinessReport, *, network: bool) -> None:
+    if not network:
+        if not any(c.name == "Telegram authentication" for c in report.checks):
+            report.add(
+                "Telegram authentication",
+                NOT_VERIFIED,
+                "offline report; run with --network to verify the stored session and channel access",
+            )
+        return
     try:
         import asyncio
 

@@ -238,6 +238,13 @@ class ExchangeAdapter(abc.ABC):
     max_batch_orders: int = 20
     #: Legacy hint read by the engine; neutral adapters own their retries.
     retries_timestamp_reads: bool = False
+    #: Engine evidence ``operation_type`` → venue endpoint label for logs/evidence.
+    ENDPOINT_LABELS: dict[str, str] = {}
+
+    def endpoint_label(self, operation: str) -> str:
+        """Exchange-specific endpoint label for an engine operation (never a MEXC path)."""
+
+        return self.ENDPOINT_LABELS.get(operation, f"{self.name}:{operation}")
 
     def __init__(self) -> None:
         self._symbols: Any = None

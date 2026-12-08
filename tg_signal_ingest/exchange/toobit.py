@@ -389,6 +389,19 @@ class ToobitSpotAdapter(ExchangeAdapter):
     supports_oco = False
     supports_attached_protection = False
     supports_fill_stream = True  # via ToobitUserDataStream; polling stays authoritative
+    ENDPOINT_LABELS = {
+        "place_order": "POST /api/v1/spot/order",
+        "place_batch": "POST /api/v1/spot/batchOrders",
+        "test_order": "POST /api/v1/spot/orderTest",
+        "cancel_order": "DELETE /api/v1/spot/order",
+        "query_order": "GET /api/v1/spot/order",
+        "query_trade_order": "GET /api/v1/spot/order",
+        "query_open_orders": "GET /api/v1/spot/openOrders",
+        "query_all_orders": "GET /api/v1/spot/tradeOrders",
+        "query_my_trades": "GET /api/v1/account/trades",
+        "account": "GET /api/v1/account",
+        "place_oco": "toobit:unsupported(no spot OCO)",
+    }
     supports_order_test = True
     max_batch_orders = MAX_BATCH_ORDERS
     retries_timestamp_reads = True

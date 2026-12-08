@@ -6,7 +6,11 @@ import logging
 import math
 from typing import Any
 
+from decimal import Decimal
+from pathlib import Path
+
 from ..config import AppConfig, ConfigError
+from ..exchange.base import ExchangeAdapter
 from ..mexc import MexcSpotClient, SharedWeightedRateGate, SymbolRegistry
 from ..repository import Repository
 from .engine import TradingEngine
@@ -163,6 +167,71 @@ def build_mexc_client(cfg: AppConfig, *, for_live_writes: bool = False) -> Any:
     return rest
 
 
+def build_exchange_client(cfg: AppConfig, *, live_guard: Any | None = None) -> ExchangeAdapter:
+    """Build the configured exchange adapter.  Default: Toobit dry-run.
+
+    * ``EXCHANGE=fake``: fully offline simulator.  Its state is kept in
+      ``data_dir/<dry_run_state_file>`` and there is no network at all.
+    * ``EXCHANGE=toobit`` + ``EXCHANGE_MODE=dry_run`` (default): Toobit reads
+      and ``orderTest`` validation, with fills simulated locally
+      (:class:`DryRunExchange`).  No real order can be created.
+    * ``EXCHANGE_MODE=live``: the live guard must approve the configuration
+      (explicit confirmation, path-1 exits and reconciliation present, and the
+      trade size viable for the 50/50 split).  Otherwise startup is refused.
+    """
+
+    from ..exchange.dry_run import DryRunExchange
+    from ..exchange.fake import FakeExchange, FakeExchangeState
+    from ..exchange.toobit import ToobitSpotAdapter
+
+    x = cfg.exchange
+    state_path = Path(cfg.data_dir) / x.dry_run_state_file
+    fee = Decimal(str(cfg.trading.exit_fee_rate_estimate))
+    if x.name == "fake":
+        if x.live_requested:
+            raise ConfigError("EXCHANGE_MODE=live is impossible with EXCHANGE=fake")
+        if state_path.is_file():
+            state = FakeExchangeState.load(state_path)
+        else:
+            state = FakeExchangeState()
+            state.free["USDT"] = Decimal(str(x.dry_run_quote_balance))
+        return FakeExchange(state, fee_rate=fee)
+    if x.name != "toobit":
+        raise ConfigError(f"unsupported exchange {x.name!r}; MEXC is retired")
+    t = x.toobit
+    if not x.live_requested:
+        venue = ToobitSpotAdapter(
+            t.api_key,
+            t.api_secret,
+            base_url=t.base_url,
+            recv_window_ms=t.recv_window_ms,
+            timeout_s=t.timeout_s,
+            live_writes_enabled=False,
+        )
+        if not venue.has_credentials:
+            log.warning("Toobit dry-run without API keys: orders are simulated without orderTest validation")
+        return DryRunExchange.with_state_file(
+            venue,
+            state_path,
+            quote_balance=Decimal(str(x.dry_run_quote_balance)),
+            fee_rate=fee,
+        )
+    from .live_guard import enforce_live_guard
+
+    adapter = ToobitSpotAdapter(
+        t.api_key,
+        t.api_secret,
+        base_url=t.base_url,
+        recv_window_ms=t.recv_window_ms,
+        timeout_s=t.timeout_s,
+        live_writes_enabled=False,  # armed only after the guard passes
+    )
+    enforce_live_guard(cfg, adapter, checker=live_guard)
+    adapter.live_writes_enabled = True
+    log.warning("LIVE Toobit trading armed: real orders will be placed (trade size %s)", cfg.trading.order_quote_amount)
+    return adapter
+
+
 def build_trading_engine(
     cfg: AppConfig,
     repo: Repository,
@@ -171,18 +240,19 @@ def build_trading_engine(
     require_client: bool = True,
     price_provider: Any | None = None,
 ) -> TradingEngine:
-    """Build the single automatic MEXC Spot pipeline.
+    """Build the automatic Spot pipeline over the configured exchange.
 
-    Construction is fail-closed on credentials and the CLI write backend, but
-    there is no acknowledgement token or product-mode gate: every valid new
-    signal is eligible for real execution subject to the trading constraints.
+    The default is a Toobit dry-run (see :func:`build_exchange_client`).  Live
+    mode is fail-closed: it needs explicit configuration and the live guard.
     """
 
-    if client is None:
-        client = build_mexc_client(cfg, for_live_writes=True)
-    # Apply the owner-selected amount with env > database > TOML precedence.
+    # Apply the owner-selected amount with env > database > TOML precedence
+    # first: the live guard checks the amount that will actually be traded.
     apply_persisted_trading_settings(cfg, repo)
-    registry = SymbolRegistry(client) if client is not None else None
+    if client is None:
+        client = build_exchange_client(cfg)
+    # Neutral adapters bring their own symbol rules (``client.symbols``).
+    registry = None if isinstance(client, ExchangeAdapter) else (SymbolRegistry(client) if client is not None else None)
     trade_store = TradeStore(repo.db, cfg.trading)
     gate = SubmissionGate(repo.db, cfg)
     engine = TradingEngine(

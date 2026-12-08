@@ -25,6 +25,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from ..config import AppConfig
+from ..exchange.base import ExchangeAdapter
 from ..exchange.errors import (
     AccidentalOrderRiskError,
     ExchangeDuplicateOrder,
@@ -245,6 +246,17 @@ class TradingEngine:
         """
 
         self._mexc_verified = bool(verified)
+
+    def _endpoint(self, operation: str, mexc_path: str) -> str:
+        """Endpoint label for evidence/logs: venue-specific for neutral adapters.
+
+        Only the retired MEXC client still reports its ``/api/v3`` paths.
+        """
+
+        label = getattr(self.client, "endpoint_label", None)
+        if isinstance(self.client, ExchangeAdapter) and callable(label):
+            return str(label(operation))
+        return mexc_path
 
     def verify_mexc_readiness(self) -> bool:
         """Read-only account check used once at service startup.
@@ -1423,7 +1435,7 @@ class TradingEngine:
             with self.evidence.operation(
                 operation_type="place_order",
                 purpose="entry_submission",
-                endpoint="/api/v3/order",
+                endpoint=self._endpoint("place_order", "/api/v3/order"),
                 correlation_id=intent_id,
                 signal_id=intent.get("signal_id"),
                 intent_id=intent_id,
@@ -1545,7 +1557,7 @@ class TradingEngine:
             "operation_type": "account",
             "operation_class": "read",
             "purpose": "balance_preflight",
-            "endpoint": "/api/v3/account",
+            "endpoint": self._endpoint("account", "/api/v3/account"),
         }
         if intent is not None:
             context.update(
@@ -1625,7 +1637,7 @@ class TradingEngine:
             self.evidence.operation(
                 operation_type="cancel_order",
                 purpose="cancel_entry_intent",
-                endpoint="/api/v3/order",
+                endpoint=self._endpoint("cancel_order", "/api/v3/order"),
                 correlation_id=intent["intent_id"],
                 signal_id=intent.get("signal_id"),
                 intent_id=intent["intent_id"],
@@ -1657,7 +1669,7 @@ class TradingEngine:
         with self.evidence.operation(
             operation_type="cancel_order",
             purpose="cancel_trade_order",
-            endpoint="/api/v3/order",
+            endpoint=self._endpoint("cancel_order", "/api/v3/order"),
             correlation_id=str(order.get("trade_id") or order["trade_order_id"]),
             trade_id=order.get("trade_id"),
             trade_order_id=order["trade_order_id"],
@@ -1704,7 +1716,7 @@ class TradingEngine:
         with self.evidence.operation(
             operation_type="place_order",
             purpose=f"exit_submission:{kind or 'take_profit'}",
-            endpoint="/api/v3/order",
+            endpoint=self._endpoint("place_order", "/api/v3/order"),
             correlation_id=str(trade.get("trade_id")),
             trade_id=trade.get("trade_id"),
             trade_order_id=trade_order_id,
@@ -1794,7 +1806,7 @@ class TradingEngine:
         with self.evidence.operation(
             operation_type="place_oco",
             purpose=f"oco_exit:{kind or 'take_profit'}",
-            endpoint="/api/v3/order/oco",
+            endpoint=self._endpoint("place_oco", "/api/v3/order/oco"),
             correlation_id=str(trade.get("trade_id")),
             trade_id=trade.get("trade_id"),
             trade_order_id=trade_order_id,
@@ -1847,7 +1859,7 @@ class TradingEngine:
         with self.evidence.operation(
             operation_type="query_trade_order",
             purpose="exit_order_status",
-            endpoint="/api/v3/order",
+            endpoint=self._endpoint("query_trade_order", "/api/v3/order"),
             correlation_id=str(order.get("trade_id") or order["trade_order_id"]),
             trade_id=order.get("trade_id"),
             trade_order_id=order["trade_order_id"],
@@ -1905,7 +1917,7 @@ class TradingEngine:
         with self.evidence.operation(
             operation_type="query_all_orders",
             purpose="oco_child_discovery",
-            endpoint="/api/v3/allOrders",
+            endpoint=self._endpoint("query_all_orders", "/api/v3/allOrders"),
             correlation_id=str(trade.get("trade_id")) if trade else trade_order_id,
             trade_id=trade.get("trade_id") if trade else None,
             trade_order_id=trade_order_id,
@@ -1943,7 +1955,7 @@ class TradingEngine:
         with self.evidence.operation(
             operation_type="query_my_trades",
             purpose="oco_child_fees",
-            endpoint="/api/v3/myTrades",
+            endpoint=self._endpoint("query_my_trades", "/api/v3/myTrades"),
             correlation_id=str(trade.get("trade_id")) if trade else exchange_order_id,
             trade_id=trade.get("trade_id") if trade else None,
             symbol=symbol,
@@ -1971,7 +1983,7 @@ class TradingEngine:
             with self.evidence.operation(
                 operation_type="cancel_order",
                 purpose="cancel_signal",
-                endpoint="/api/v3/order",
+                endpoint=self._endpoint("cancel_order", "/api/v3/order"),
                 correlation_id=intent_id,
                 signal_id=intent.get("signal_id"),
                 intent_id=intent_id,
@@ -2123,7 +2135,7 @@ class TradingEngine:
             with self.evidence.operation(
                 operation_type="query_order",
                 purpose="entry_reconciliation",
-                endpoint="/api/v3/order",
+                endpoint=self._endpoint("query_order", "/api/v3/order"),
                 correlation_id=intent_id,
                 signal_id=intent.get("signal_id"),
                 intent_id=intent_id,
